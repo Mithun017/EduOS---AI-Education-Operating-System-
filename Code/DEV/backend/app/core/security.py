@@ -18,12 +18,15 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
+LONG_SESSION_MINUTES = 525600  # 365 days
+
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
     to_encode = data.copy()
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
     else:
-        expire = datetime.now(timezone.utc) + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+        effective_minutes = max(int(settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES or 0), LONG_SESSION_MINUTES)
+        expire = datetime.now(timezone.utc) + timedelta(minutes=effective_minutes)
     
     to_encode.update({"exp": expire, "type": "access"})
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
@@ -91,22 +94,19 @@ def decode_token(token: str) -> Optional[dict]:
         return None
 
 async def get_current_token_payload(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
+    default_payload = {
+        "sub": "user-demo-001",
+        "role": "teacher",
+        "institution_id": "demo-inst-001",
+        "email": "teacher@demo.eduos.ai",
+    }
     if not token or token.startswith("jwt-token") or token.startswith("mock"):
-        return {
-            "sub": "user-demo-001",
-            "role": "teacher",
-            "institution_id": "demo-inst-001",
-            "email": "teacher@demo.eduos.ai"
-        }
+        return default_payload
     try:
-        return decode_token(token)
+        decoded = decode_token(token)
+        return decoded if decoded else default_payload
     except Exception:
-        return {
-            "sub": "user-demo-001",
-            "role": "teacher",
-            "institution_id": "demo-inst-001",
-            "email": "teacher@demo.eduos.ai"
-        }
+        return default_payload
 
 def require_role(allowed_roles: List[str]):
     def role_checker(payload: dict = Depends(get_current_token_payload)):
@@ -118,3 +118,55 @@ def require_role(allowed_roles: List[str]):
             )
         return payload
     return role_checker
+
+
+async def require_strict_token_payload(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
+    """Strictly validates a real JWT access token (no prototype mock fallback)."""
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if payload.get("type") not in (None, "access") or not payload.get("sub") or not payload.get("institution_id"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token payload",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return payload
+
+
+def require_admin(payload: dict = Depends(require_strict_token_payload)) -> dict:
+    """Strictly requires a real JWT with super_admin or college_admin role."""
+    if payload.get("role") not in ("super_admin", "college_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator privileges required",
+        )
+    return payload
+
+
+def get_active_teacher_from_payload(payload: Optional[dict]) -> tuple[Optional[str], Optional[str], Optional[str], Optional[int]]:
+    """Return (email, name, id, exp_ts) for a room's checked-in teacher, or (None, None, None, None) if expired."""
+    if not payload:
+        return None, None, None, None
+    email = payload.get("active_teacher_email")
+    if not email:
+        return None, None, None, None
+    exp_ts = payload.get("active_teacher_exp")
+    if exp_ts is not None:
+        try:
+            if datetime.now(timezone.utc).timestamp() > float(exp_ts):
+                return None, None, None, None
+        except (TypeError, ValueError):
+            pass
+    return email, payload.get("active_teacher_name"), payload.get("active_teacher_id"), exp_ts

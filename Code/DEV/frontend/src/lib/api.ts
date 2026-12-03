@@ -26,6 +26,12 @@ export interface LoginResponse {
   role: string;
   full_name: string;
   institution_id: string;
+  email?: string;
+  must_change_password?: boolean;
+  room_number?: string | null;
+  active_teacher_email?: string | null;
+  active_teacher_name?: string | null;
+  active_teacher_expires_at?: string | null;
 }
 
 export const fetchAcademicContext = async (): Promise<AcademicSubject[]> => {
@@ -36,15 +42,121 @@ export const fetchAcademicContext = async (): Promise<AcademicSubject[]> => {
   return response.json();
 };
 
-export const loginUser = async (email: string, password: string): Promise<LoginResponse> => {
+export const loginUser = async (
+  emailOrRoom: string,
+  password: string,
+  options?: { roomNumber?: string; teacherEmail?: string }
+): Promise<LoginResponse> => {
+  const payload: Record<string, any> = {
+    email: emailOrRoom,
+    password,
+  };
+  if (options?.roomNumber) payload.room_number = options.roomNumber;
+  if (options?.teacherEmail !== undefined) payload.teacher_email = options.teacherEmail;
+
   const response = await fetch(`${API_BASE_URL}/api/v1/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify(payload),
   });
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}));
     throw new Error(errorData.detail || "Authentication failed");
+  }
+  return response.json();
+};
+
+export const checkInRoomTeacher = async (
+  token: string,
+  teacherEmail?: string
+): Promise<LoginResponse> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/auth/room-teacher`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`,
+    },
+    body: JSON.stringify({ teacher_email: teacherEmail || "" }),
+  });
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || "Failed to update room teacher");
+  }
+  return response.json();
+};
+
+export const refreshAuthSession = async (token: string): Promise<LoginResponse> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/auth/refresh-session`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`,
+    },
+  });
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    const err = new Error(errorData.detail || "Session refresh failed") as Error & { status?: number };
+    err.status = response.status;
+    throw err;
+  }
+  return response.json();
+};
+
+export const lookupLiveClassroom = async (roomNumber: string): Promise<{
+  found: boolean;
+  room_id: string;
+  room_code: string;
+  secret_token: string;
+  teacher_name?: string | null;
+  teacher_email?: string | null;
+  student_count: number;
+}> => {
+  const params = new URLSearchParams({ room_number: roomNumber.trim() });
+  const response = await fetch(`${API_BASE_URL}/api/v1/classroom/lookup?${params.toString()}`);
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "No active live session found for that Room");
+  }
+  return response.json();
+};
+
+export const lookupRegisteredStudentForLink = async (
+  roomId: string,
+  secretToken: string,
+  email: string
+): Promise<{ registered: boolean; full_name?: string | null; email?: string }> => {
+  const params = new URLSearchParams({
+    room_id: roomId,
+    secret_token: secretToken,
+    email: email.trim(),
+  });
+  const response = await fetch(`${API_BASE_URL}/api/v1/classroom/lookup-student?${params.toString()}`);
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "Could not verify classroom invitation");
+  }
+  return response.json();
+};
+
+export const verifyClassroomStudent = async (
+  roomId: string,
+  secretToken: string,
+  email: string,
+  fullName?: string
+): Promise<LoginResponse> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/classroom/verify-student`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      room_id: roomId,
+      secret_token: secretToken,
+      email: email.trim(),
+      ...(fullName && fullName.trim() ? { full_name: fullName.trim() } : {}),
+    }),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "Student verification failed");
   }
   return response.json();
 };
@@ -97,7 +209,460 @@ export const askStudentHTTP = async (
   return response.json();
 };
 
-// Canvas & Drawing System Interfaces
+export const getAdminBootstrapStatus = async (): Promise<{ needs_setup: boolean }> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/auth/admin-bootstrap-status`);
+  if (!res.ok) return { needs_setup: false };
+  return res.json();
+};
+
+export const bootstrapFirstAdmin = async (
+  fullName: string,
+  email: string,
+  password: string
+): Promise<LoginResponse> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/auth/admin-bootstrap`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ full_name: fullName, email, password }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Admin setup failed");
+  }
+  return res.json();
+};
+
+export const changePassword = async (
+  token: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ status: string; message: string }> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/auth/change-password`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`
+    },
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+  });
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || "Failed to update password");
+  }
+  return response.json();
+};
+
+// ============================================================================
+// Admin Console & Monitoring APIs
+// ============================================================================
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  full_name: string;
+  room_number?: string | null;
+  role: string;
+  tag?: string | null;
+  is_active: boolean;
+  must_change_password: boolean;
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface CreateAdminUserResponse {
+  user: AdminUserSummary;
+  temp_password: string;
+}
+
+export type BulkImportRole = "student" | "teacher" | "hod";
+
+export interface BulkParsedStudentRow {
+  full_name: string;
+  email: string;
+  role: BulkImportRole;
+  tag?: string | null;
+  temp_password?: string | null;
+}
+
+export interface BulkParseFileResponse {
+  detected_format: string;
+  rows: BulkParsedStudentRow[];
+  warnings: string[];
+}
+
+export interface BulkStudentResponse {
+  created_count: number;
+  skipped_count: number;
+  results: Array<{
+    email: string;
+    full_name: string;
+    role?: string;
+    tag?: string | null;
+    status: string;
+    temp_password?: string | null;
+    user?: AdminUserSummary | null;
+  }>;
+}
+
+export interface AdminMonitoringSnapshot {
+  institution_id: string;
+  summary: Record<string, any>;
+  providers: Array<{
+    name: string;
+    priority: number;
+    configured: boolean;
+    supports_vision: boolean;
+    message_count: number;
+    tokens_used?: number;
+    avg_latency_ms: number | null;
+  }>;
+  services: Record<string, boolean>;
+  live_classrooms: Array<{
+    room_id: string;
+    room_code: string;
+    teacher_connected: boolean;
+    teacher_name?: string | null;
+    teacher_email?: string | null;
+    student_count: number;
+    students: string[];
+    object_count: number;
+    seq: number;
+    created_at: number;
+  }>;
+  recent_ai_events: Array<{
+    id: string;
+    mode: string;
+    provider_used: string | null;
+    response_mode: string | null;
+    tokens_used: number | null;
+    latency_ms: number | null;
+    created_at: string;
+  }>;
+  canvas_sessions: Array<{
+    id: string;
+    topic_id: string;
+    owner_name: string;
+    object_count: number;
+    updated_at: string;
+  }>;
+  response_mode_breakdown: Record<string, number>;
+  user_telemetry?: Array<{
+    user_id: string;
+    full_name: string;
+    email: string;
+    role: string;
+    tag?: string | null;
+    canvas_time_seconds: number;
+    canvas_objects_count: number;
+    ai_calls_count: number;
+    tokens_used: number;
+    last_activity_at: string | null;
+  }>;
+  room_telemetry?: Array<{
+    room_id: string;
+    room_number: string;
+    tag?: string | null;
+    is_active: boolean;
+    active_now: boolean;
+    canvas_time_seconds: number;
+    canvas_objects_count: number;
+    ai_calls_count: number;
+    tokens_used: number;
+    live_sessions_count: number;
+    teachers_seen: string[];
+    last_activity_at: string | null;
+  }>;
+  system_activity_log?: Array<{
+    id: string;
+    category: string;
+    action: string;
+    user_name?: string | null;
+    user_role?: string | null;
+    provider_used?: string | null;
+    tokens_used: number;
+    latency_ms?: number | null;
+    duration_seconds: number;
+    metadata_summary?: string | null;
+    created_at: string;
+  }>;
+}
+
+const adminHeaders = (token: string) => ({
+  "Content-Type": "application/json",
+  "Authorization": `Bearer ${token}`
+});
+
+const throwAdminApiError = async (res: Response, fallback: string): Promise<never> => {
+  const errData = await res.json().catch(() => ({}));
+  const err = new Error(errData.detail || fallback) as Error & { status?: number };
+  err.status = res.status;
+  throw err;
+};
+
+export const fetchAdminUsers = async (
+  token: string,
+  role?: string,
+  search?: string,
+  tag?: string
+): Promise<AdminUserSummary[]> => {
+  const params = new URLSearchParams();
+  if (role && role !== "all") params.set("role", role);
+  if (search) params.set("search", search);
+  if (tag && tag !== "all") params.set("tag", tag);
+  const qs = params.toString();
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/users${qs ? `?${qs}` : ""}`, {
+    headers: adminHeaders(token)
+  });
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to load users");
+  }
+  return res.json();
+};
+
+export const createAdminUser = async (
+  token: string,
+  payload: {
+    full_name?: string;
+    email?: string;
+    room_number?: string;
+    role: string;
+    tag?: string | null;
+    temp_password?: string;
+    is_active?: boolean;
+    must_change_password?: boolean;
+  }
+): Promise<CreateAdminUserResponse> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/users`, {
+    method: "POST",
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to create user");
+  }
+  return res.json();
+};
+
+export const bulkGrantStudents = async (
+  token: string,
+  students: Array<{
+    full_name: string;
+    email: string;
+    role?: BulkImportRole | string;
+    tag?: string | null;
+    temp_password?: string | null;
+  }>,
+  defaultTempPassword?: string,
+  defaultTag?: string | null,
+  mustChangePassword: boolean = true
+): Promise<BulkStudentResponse> => {
+  const sanitizedStudents = students.map((s) => {
+    const trimmedPass = s.temp_password?.trim();
+    const trimmedTag = s.tag?.trim();
+    return {
+      full_name: s.full_name.trim(),
+      email: s.email.trim().toLowerCase(),
+      ...(s.role ? { role: s.role } : {}),
+      ...(trimmedTag ? { tag: trimmedTag } : {}),
+      ...(trimmedPass ? { temp_password: trimmedPass } : {}),
+    };
+  });
+  const trimmedDefault = defaultTempPassword?.trim();
+  const trimmedDefaultTag = defaultTag?.trim();
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/bulk-students`, {
+    method: "POST",
+    headers: adminHeaders(token),
+    body: JSON.stringify({
+      students: sanitizedStudents,
+      ...(trimmedDefault ? { default_temp_password: trimmedDefault } : {}),
+      ...(trimmedDefaultTag ? { default_tag: trimmedDefaultTag } : {}),
+      must_change_password: mustChangePassword,
+    })
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Bulk student creation failed");
+  }
+  return res.json();
+};
+
+export const parseBulkStudentFile = async (
+  token: string,
+  file: File
+): Promise<BulkParseFileResponse> => {
+  const formData = new FormData();
+  formData.append("file", file);
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/bulk-parse-file`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to parse uploaded student file");
+  }
+  return res.json();
+};
+
+export const downloadBulkStudentTemplate = async (
+  token: string,
+  format: "xlsx" | "csv" = "xlsx"
+): Promise<Blob> => {
+  const res = await fetch(
+    `${API_BASE_URL}/api/v1/admin/users/bulk-template?format=${encodeURIComponent(format)}`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to download template");
+  }
+  return res.blob();
+};
+
+export const updateAdminUser = async (
+  token: string,
+  userId: string,
+  payload: { full_name?: string; role?: string; tag?: string | null; is_active?: boolean; must_change_password?: boolean }
+): Promise<AdminUserSummary> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/${userId}`, {
+    method: "PATCH",
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to update user");
+  }
+  return res.json();
+};
+
+export const resetAdminUserPassword = async (
+  token: string,
+  userId: string,
+  tempPassword?: string
+): Promise<{ user_id: string; email: string; temp_password: string }> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/${userId}/reset-password`, {
+    method: "POST",
+    headers: adminHeaders(token),
+    body: JSON.stringify(tempPassword ? { temp_password: tempPassword } : {})
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to reset password");
+  }
+  return res.json();
+};
+
+export const deleteAdminUser = async (token: string, userId: string): Promise<void> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/${userId}`, {
+    method: "DELETE",
+    headers: adminHeaders(token)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to delete user");
+  }
+};
+
+export const fetchAdminMonitoring = async (token: string): Promise<AdminMonitoringSnapshot> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/monitoring`, {
+    headers: adminHeaders(token)
+  });
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to load monitoring data");
+  }
+  return res.json();
+};
+
+export const closeAdminClassroom = async (token: string, roomId: string): Promise<void> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/classrooms/${roomId}/close`, {
+    method: "POST",
+    headers: adminHeaders(token)
+  });
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to close classroom");
+  }
+};
+
+export interface AdminApiConfig {
+  providers: Array<{
+    id: string;
+    label: string;
+    env_key: string;
+    is_set: boolean;
+    masked_key: string;
+    base_url?: string;
+  }>;
+  cloudinary: {
+    cloud_name: string;
+    api_key_set: boolean;
+    api_key_masked: string;
+    api_secret_set: boolean;
+    api_secret_masked: string;
+  };
+  rate_limit_requests_per_minute: number;
+}
+
+export interface TestApiProviderResult {
+  provider: string;
+  status: "ok" | "error";
+  latency_ms: number;
+  detail: string;
+}
+
+export const fetchAdminApiConfig = async (token: string): Promise<AdminApiConfig> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/api-config`, {
+    headers: adminHeaders(token)
+  });
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to load API configuration");
+  }
+  return res.json();
+};
+
+export const updateAdminApiConfig = async (
+  token: string,
+  payload: Record<string, any>
+): Promise<AdminApiConfig> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/api-config`, {
+    method: "PUT",
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to save API configuration");
+  }
+  return res.json();
+};
+
+export const testAdminApiProvider = async (
+  token: string,
+  providerId: string,
+  overrideKey?: string,
+  overrideBaseUrl?: string
+): Promise<TestApiProviderResult> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/api-config/test`, {
+    method: "POST",
+    headers: adminHeaders(token),
+    body: JSON.stringify({
+      provider_id: providerId,
+      override_key: overrideKey || undefined,
+      override_base_url: overrideBaseUrl || undefined
+    })
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to test provider");
+  }
+  return res.json();
+};
 export interface CanvasObject {
   id: string;
   type: 'stroke' | 'shape' | 'formula' | 'text' | 'image' | 'document';
@@ -128,7 +693,9 @@ export const fetchCanvasSession = async (
     headers: { "Authorization": `Bearer ${token}` }
   });
   if (!response.ok) {
-    throw new Error("Failed to fetch canvas session");
+    const err: any = new Error(`Failed to fetch canvas session (${response.status})`);
+    err.status = response.status;
+    throw err;
   }
   return response.json();
 };
@@ -152,19 +719,32 @@ export const saveCanvasObjects = async (
   return response.json();
 };
 
+export interface RecognizeFormulaResult {
+  formula_text: string;
+  content_type?: string;
+  transcription?: string | null;
+  latex?: string | null;
+  plottable_expression?: string | null;
+  summary?: string | null;
+  concepts?: string[];
+  detected_language?: string;
+  provider_used?: string | null;
+}
+
 export const recognizeFormula = async (
   token: string,
   sessionId: string,
   strokesJson?: string,
-  imageBase64?: string
-): Promise<{ formula_text: string }> => {
-  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/${sessionId}/recognize-formula`, {
+  imageBase64?: string,
+  mode: string = "auto"
+): Promise<RecognizeFormulaResult> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/${sessionId || "local-board"}/recognize-formula`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${token}`
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ strokes_json: strokesJson, image_base64: imageBase64 })
+    body: JSON.stringify({ strokes_json: strokesJson, image_base64: imageBase64, mode })
   });
   if (!response.ok) {
     throw new Error("Failed to recognize formula");
@@ -177,11 +757,11 @@ export const plotFormula = async (
   sessionId: string,
   formulaText: string
 ): Promise<{ chart_type: string; labels: string[]; series: any[] }> => {
-  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/${sessionId}/plot`, {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/${sessionId || "local-board"}/plot`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${token}`
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({ formula_text: formulaText })
   });
@@ -211,15 +791,17 @@ export const fetch3DKnowledgeGraph = async (
 
 export const searchWebForSelection = async (
   token: string,
-  query: string
+  query: string,
+  imageBase64?: string,
+  strokesJson?: string
 ) => {
   const response = await fetch(`${API_BASE_URL}/api/v1/canvas/web-search`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${token}`
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ query })
+    body: JSON.stringify({ query, image_base64: imageBase64, strokes_json: strokesJson })
   });
   if (!response.ok) {
     throw new Error("Failed to perform web search for selection");
@@ -229,20 +811,80 @@ export const searchWebForSelection = async (
 
 export const visualizeConceptForSelection = async (
   token: string,
-  text: string
+  text: string,
+  imageBase64?: string,
+  strokesJson?: string
 ) => {
   const response = await fetch(`${API_BASE_URL}/api/v1/canvas/visualize`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${token}`
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ text })
+    body: JSON.stringify({ text, image_base64: imageBase64, strokes_json: strokesJson })
   });
   if (!response.ok) {
     throw new Error("Failed to visualize concept");
   }
   return response.json();
+};
+
+export interface CanvasAskResponse {
+  answer: string;
+  board_summary?: string | null;
+  key_points: string[];
+  follow_up_suggestions: string[];
+  analyzed_canvas: boolean;
+  provider_used?: string | null;
+}
+
+export const askAboutCanvas = async (
+  token: string,
+  payload: {
+    question: string;
+    role: "teacher" | "student";
+    topic_name?: string;
+    image_base64?: string;
+    strokes_json?: string;
+    room_number?: string;
+    teacher_email?: string;
+  }
+): Promise<CanvasAskResponse> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/ask-about-canvas`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error("Failed to analyze canvas question");
+  }
+  return response.json();
+};
+
+export const sendCanvasHeartbeat = async (
+  token: string,
+  payload: {
+    topic_id: string;
+    duration_seconds: number;
+    object_count: number;
+    strokes_added?: number;
+    role?: string;
+    room_number?: string;
+    teacher_email?: string;
+  }
+): Promise<void> => {
+  await fetch(`${API_BASE_URL}/api/v1/canvas/telemetry-heartbeat`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(payload),
+    keepalive: true,
+  }).catch(() => {});
 };
 
 export const uploadClassroomDocument = async (file: File): Promise<{

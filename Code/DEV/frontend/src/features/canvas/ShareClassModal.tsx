@@ -14,7 +14,7 @@ export const ShareClassModal: React.FC<ShareClassModalProps> = ({ isOpen, onClos
 
   if (!isOpen || !roomId || !roomSecret) return null;
 
-  const shareUrl = `${window.location.origin}/student?room=${roomId}&secret=${roomSecret}`;
+  const shareUrl = `${window.location.origin}/student?room=${roomId}&secret=${roomSecret}${roomCode ? `&code=${encodeURIComponent(roomCode)}` : ''}`;
 
   const handleCopyLink = () => {
     navigator.clipboard.writeText(shareUrl);

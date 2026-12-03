@@ -1,5 +1,8 @@
+from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Optional
+
+BACKEND_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 class Settings(BaseSettings):
     # AI Providers
@@ -20,11 +23,11 @@ class Settings(BaseSettings):
     CLOUDINARY_API_KEY: str = ""
     CLOUDINARY_API_SECRET: str = ""
 
-    # Security / JWT
+    # Security / JWT (long-lived 365-day sessions until explicit logout)
     JWT_SECRET_KEY: str = "replace_with_a_strong_random_secret_minimum_32_chars"
     JWT_ALGORITHM: str = "HS256"
-    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 525600
+    JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 365
 
     # Rate Limiting
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 100
@@ -35,7 +38,7 @@ class Settings(BaseSettings):
     APP_PORT: int = 8000
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(BACKEND_ENV_FILE) if BACKEND_ENV_FILE.exists() else ".env",
         env_file_encoding="utf-8",
         extra="ignore"
     )

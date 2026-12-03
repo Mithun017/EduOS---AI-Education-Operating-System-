@@ -36,8 +36,9 @@ echo - Backend will run at: http://127.0.0.1:8000
 echo - Frontend will run at: http://localhost:5173
 echo ==========================================
 echo.
-echo 🌐 Opening Frontend in your default browser in 5 seconds...
-ping 127.0.0.1 -n 4 >nul
+echo Waiting for backend (http://127.0.0.1:8000/health) to be ready...
+powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(20); while ((Get-Date) -lt $deadline) { try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/health' -UseBasicParsing -TimeoutSec 1; if ($r.StatusCode -eq 200) { break } } catch {}; Start-Sleep -Milliseconds 500 }"
+echo 🌐 Opening Frontend in your default browser...
 start http://localhost:5173
 
 pause

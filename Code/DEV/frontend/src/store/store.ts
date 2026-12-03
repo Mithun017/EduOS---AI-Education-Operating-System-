@@ -8,6 +8,10 @@ export interface UserSession {
   fullName: string;
   institutionId: string;
   email: string;
+  roomNumber?: string;
+  activeTeacherEmail?: string;
+  activeTeacherName?: string;
+  activeTeacherExpiresAt?: number;
   rollNumber?: string;
   employeeId?: string;
 }
@@ -50,8 +54,15 @@ export interface RoomChatMessage {
   sender_role: string;
   sender_name: string;
   text: string;
+  message_kind?: 'message' | 'question' | 'answer';
   timestamp: string;
   file_attachment?: FileAttachment;
+}
+
+export interface CanvasSnapshot {
+  imageBase64?: string;
+  objectsJson: string;
+  objectCount: number;
 }
 
 interface EduOSStore {
@@ -80,6 +91,8 @@ interface EduOSStore {
   lastSeq: number;
   roomChatMessages: RoomChatMessage[];
   roomWsSend: ((msg: any) => void) | null;
+  teacherResponseMode: 'hybrid' | 'institution_grounded' | 'general';
+  captureCanvasSnapshot: (() => Promise<CanvasSnapshot>) | null;
 
   setUser: (user: UserSession | null) => void;
   setSubjects: (subjects: AcademicSubject[]) => void;
@@ -90,6 +103,7 @@ interface EduOSStore {
   setTheme: (theme: 'light' | 'dark') => void;
   toggleTheme: () => void;
   setCanvasModeActive: (active: boolean) => void;
+  setTeacherResponseMode: (mode: 'hybrid' | 'institution_grounded' | 'general') => void;
   saveCanvasToHistory: (objects: any[], title?: string) => void;
   deleteCanvasFromHistory: (id: string) => void;
   loadCanvasSession: (session: SavedCanvasSession | null) => void;
@@ -100,7 +114,10 @@ interface EduOSStore {
   setIsLiveConnected: (connected: boolean) => void;
   setLastSeq: (seq: number) => void;
   addRoomChatMessage: (msg: RoomChatMessage) => void;
+  setRoomChatMessages: (msgs: RoomChatMessage[]) => void;
+  clearRoomChat: () => void;
   setRoomWsSend: (fn: ((msg: any) => void) | null) => void;
+  setCaptureCanvasSnapshot: (fn: (() => Promise<CanvasSnapshot>) | null) => void;
 
   // Dynamic Management Actions
   addTeacher: (name: string, employeeId: string) => void;
@@ -157,6 +174,8 @@ export const useEduOSStore = create<EduOSStore>()(
       lastSeq: 0,
       roomChatMessages: [],
       roomWsSend: null,
+      teacherResponseMode: 'hybrid',
+      captureCanvasSnapshot: null,
 
       setUser: (user) => set({ user }),
       saveCanvasToHistory: (objects: any[], title?: string) => {
@@ -191,12 +210,16 @@ export const useEduOSStore = create<EduOSStore>()(
       })),
       loadCanvasSession: (session: SavedCanvasSession | null) => set({ activeCanvasSessionToLoad: session }),
 
-      setRoomSession: (info) => set({
-        roomId: info.roomId,
-        roomCode: info.roomCode || null,
-        roomSecret: info.roomSecret || null,
-        roomRole: info.roomRole || 'teacher',
-        studentDisplayName: info.studentDisplayName || 'Student'
+      setRoomSession: (info) => set((state) => {
+        const roomChanged = info.roomId !== state.roomId;
+        return {
+          roomId: info.roomId,
+          roomCode: info.roomCode !== undefined ? info.roomCode : state.roomCode,
+          roomSecret: info.roomSecret !== undefined ? info.roomSecret : state.roomSecret,
+          roomRole: info.roomRole || 'teacher',
+          studentDisplayName: info.studentDisplayName || 'Student',
+          ...(roomChanged ? { roomChatMessages: [], connectedStudents: [] } : {}),
+        };
       }),
       setConnectedStudents: (students, isTeacherConnected) => set({
         connectedStudents: students,
@@ -205,10 +228,15 @@ export const useEduOSStore = create<EduOSStore>()(
       setIsTeacherConnected: (connected) => set({ isTeacherConnected: connected }),
       setIsLiveConnected: (connected) => set({ isLiveConnected: connected }),
       setLastSeq: (seq) => set({ lastSeq: seq }),
-      addRoomChatMessage: (msg) => set((state) => ({
-        roomChatMessages: [...state.roomChatMessages, msg]
-      })),
+      addRoomChatMessage: (msg) => set((state) => {
+        if (state.roomChatMessages.some((m) => m.id === msg.id)) return state;
+        return { roomChatMessages: [...state.roomChatMessages, msg] };
+      }),
+      setRoomChatMessages: (msgs) => set({ roomChatMessages: msgs }),
+      clearRoomChat: () => set({ roomChatMessages: [] }),
       setRoomWsSend: (fn: ((msg: any) => void) | null) => set({ roomWsSend: fn }),
+      setTeacherResponseMode: (teacherResponseMode) => set({ teacherResponseMode }),
+      setCaptureCanvasSnapshot: (fn) => set({ captureCanvasSnapshot: fn }),
   setSubjects: (subjects) => {
     set({ subjects });
     if (subjects.length > 0) {

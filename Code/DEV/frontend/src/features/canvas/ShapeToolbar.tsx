@@ -1,5 +1,7 @@
 import React, { useState, useRef } from 'react';
-import { PenTool, Eraser, Trash2, Undo2, Redo2, Grid, Move, BarChart2, Edit3, Shapes, Globe, Sparkles, ChevronDown, Upload } from 'lucide-react';
+import { PenTool, Eraser, Trash2, Undo2, Redo2, Grid, Move, BarChart2, Edit3, Shapes, Globe, Sparkles, ChevronDown, Upload, Crop } from 'lucide-react';
+
+export type AnalysisToolKind = 'plot' | 'visualize' | 'web_search';
 
 interface ShapeToolbarProps {
   activeTool: 'pen' | 'eraser' | 'lasso' | 'select';
@@ -20,6 +22,8 @@ interface ShapeToolbarProps {
   onRecognize: () => void;
   onWebSearch: () => void;
   onVisualize: () => void;
+  onCropAnalyze?: (tool: AnalysisToolKind) => void;
+  pendingCropTool?: AnalysisToolKind | null;
   onSaveCanvas: () => void;
   onUploadFile?: (file: File) => void;
   hasSelection: boolean;
@@ -61,6 +65,8 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
   onRecognize,
   onWebSearch,
   onVisualize,
+  onCropAnalyze,
+  pendingCropTool,
   onSaveCanvas,
   onUploadFile,
   hasSelection: _hasSelection,
@@ -84,6 +90,19 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
   const [showAnalysisPopover, setShowAnalysisPopover] = useState(false);
   const popoverTimeoutRef = useRef<any>(null);
   const analysisTimeoutRef = useRef<any>(null);
+  const analysisOpenedAtRef = useRef<number>(0);
+  const analysisContainerRef = useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (!showAnalysisPopover) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (analysisContainerRef.current && !analysisContainerRef.current.contains(e.target as Node)) {
+        setShowAnalysisPopover(false);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    return () => window.removeEventListener('pointerdown', handleOutside);
+  }, [showAnalysisPopover]);
 
   const handlePointerDown = (e: React.PointerEvent) => {
     try {
@@ -171,13 +190,16 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
 
   const handleMouseEnterAnalysis = () => {
     if (analysisTimeoutRef.current) clearTimeout(analysisTimeoutRef.current);
-    setShowAnalysisPopover(true);
+    setShowAnalysisPopover((prev) => {
+      if (!prev) analysisOpenedAtRef.current = Date.now();
+      return true;
+    });
   };
 
   const handleMouseLeaveAnalysis = () => {
     analysisTimeoutRef.current = setTimeout(() => {
       setShowAnalysisPopover(false);
-    }, 300);
+    }, 350);
   };
 
   // COLLAPSED MODE: Sleek round movable button widget with user reference SVG icon
@@ -389,72 +411,114 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
 
       {/* 3. AI ANALYSIS BUTTON WITH HOVER POPOVER */}
       <div
+        ref={analysisContainerRef}
         className="relative"
         onMouseEnter={handleMouseEnterAnalysis}
         onMouseLeave={handleMouseLeaveAnalysis}
       >
         <button
-          onClick={() => setShowAnalysisPopover(!showAnalysisPopover)}
-          className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)] rounded-xl text-xs font-bold transition-all shadow-sm hover:scale-105 active:scale-95 cursor-pointer"
-          title="AI Analysis Tools (Plot Math, Visualize AI, OCR & Web Search)"
+          type="button"
+          onClick={() => {
+            // Avoid collapsing immediately when hover just opened the menu < 250ms before click
+            if (showAnalysisPopover && Date.now() - analysisOpenedAtRef.current < 250) {
+              return;
+            }
+            setShowAnalysisPopover((prev) => !prev);
+          }}
+          className={`flex items-center gap-1.5 px-3 py-1.5 border rounded-xl text-xs font-bold transition-all shadow-sm hover:scale-105 active:scale-95 cursor-pointer ${
+            pendingCropTool
+              ? 'bg-amber-500/20 text-amber-300 border-amber-400/60 animate-pulse'
+              : 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--border-subtle)] hover:border-[var(--accent-primary)]'
+          }`}
+          title="AI Analysis Tools (Click tool = Full page • Crop icon = Select area)"
         >
-          <Sparkles size={14} />
-          <span>Analysis</span>
+          {pendingCropTool ? <Crop size={14} /> : <Sparkles size={14} />}
+          <span>{pendingCropTool ? 'Cropping...' : 'Analysis'}</span>
           <ChevronDown size={12} className={`transition-transform duration-200 ${showAnalysisPopover ? 'rotate-180' : ''}`} />
         </button>
 
-        {/* Hover / Click Popover Menu for AI Analysis Tools */}
+        {/* Hover / Click Popover Menu for AI Analysis Tools (pt-2 hover bridge prevents gap flicker) */}
         {showAnalysisPopover && (
           <div
-            className="absolute top-full right-0 mt-2 p-2 bg-[var(--card-bg)] backdrop-blur-2xl border border-[var(--border-subtle)] rounded-2xl shadow-2xl z-[100] min-w-[220px] space-y-1 animate-fade-in pointer-events-auto"
+            className="absolute top-full right-0 pt-2 z-[120] pointer-events-auto"
             onMouseEnter={handleMouseEnterAnalysis}
             onMouseLeave={handleMouseLeaveAnalysis}
+            onPointerDown={(e) => e.stopPropagation()}
           >
-            <div className="px-2 py-1 border-b border-[var(--border-subtle)] mb-1">
-              <span className="text-[9px] font-extrabold uppercase text-[var(--text-secondary)] tracking-wider">AI Analysis Tools</span>
+            <div className="p-2 bg-[var(--card-bg)] backdrop-blur-2xl border border-[var(--border-subtle)] rounded-2xl shadow-2xl min-w-[260px] space-y-1 animate-fade-in">
+              <div className="px-2 py-1 border-b border-[var(--border-subtle)] mb-1 flex items-center justify-between gap-2">
+                <span className="text-[9px] font-extrabold uppercase text-[var(--text-secondary)] tracking-wider">AI Analysis Tools</span>
+                <span className="text-[8px] font-mono text-[var(--text-secondary)] opacity-80">Name = Page • Crop = Area</span>
+              </div>
+
+              {([
+                {
+                  id: 'plot' as const,
+                  title: 'Plot Math',
+                  desc: 'OCR & curve plotting',
+                  icon: BarChart2,
+                  onFullPage: onRecognize,
+                },
+                {
+                  id: 'visualize' as const,
+                  title: 'Visualize AI',
+                  desc: 'Conceptual breakdown card',
+                  icon: Sparkles,
+                  onFullPage: onVisualize,
+                },
+                {
+                  id: 'web_search' as const,
+                  title: 'OCR & Web Search',
+                  desc: 'Grounded Tavily web search',
+                  icon: Globe,
+                  onFullPage: onWebSearch,
+                },
+              ]).map((item) => {
+                const Icon = item.icon;
+                const isCroppingThis = pendingCropTool === item.id;
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-1 rounded-xl hover:bg-[var(--accent-primary-soft)]/50 transition-all"
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShowAnalysisPopover(false);
+                        item.onFullPage();
+                      }}
+                      className="flex-1 flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] hover:text-[var(--accent-primary)] transition-all cursor-pointer text-left"
+                      title={`Scan entire canvas with ${item.title}`}
+                    >
+                      <Icon size={14} className="text-[var(--accent-primary)] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="font-bold">{item.title}</div>
+                        <div className="text-[9px] font-normal text-[var(--text-secondary)]">{item.desc}</div>
+                      </div>
+                    </button>
+                    {onCropAnalyze && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShowAnalysisPopover(false);
+                          onCropAnalyze(item.id);
+                        }}
+                        className={`mr-1.5 p-1.5 rounded-lg border transition-all cursor-pointer shrink-0 ${
+                          isCroppingThis
+                            ? 'bg-amber-500/25 text-amber-300 border-amber-400'
+                            : 'bg-[var(--input-bg)]/80 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] border-[var(--border-subtle)] hover:border-[var(--accent-primary)]'
+                        }`}
+                        title={`Crop & select a particular area for ${item.title}`}
+                      >
+                        <Crop size={13} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-
-            <button
-              onClick={() => {
-                onRecognize();
-                setShowAnalysisPopover(false);
-              }}
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-primary-soft)] hover:text-[var(--accent-primary)] transition-all cursor-pointer text-left"
-            >
-              <BarChart2 size={14} className="text-[var(--accent-primary)]" />
-              <div>
-                <div className="font-bold">Plot Math</div>
-                <div className="text-[9px] font-normal text-[var(--text-secondary)]">OCR & curve plotting</div>
-              </div>
-            </button>
-
-            <button
-              onClick={() => {
-                onVisualize();
-                setShowAnalysisPopover(false);
-              }}
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-primary-soft)] hover:text-[var(--accent-primary)] transition-all cursor-pointer text-left"
-            >
-              <Sparkles size={14} className="text-[var(--accent-primary)]" />
-              <div>
-                <div className="font-bold">Visualize AI</div>
-                <div className="text-[9px] font-normal text-[var(--text-secondary)]">Conceptual breakdown card</div>
-              </div>
-            </button>
-
-            <button
-              onClick={() => {
-                onWebSearch();
-                setShowAnalysisPopover(false);
-              }}
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-primary-soft)] hover:text-[var(--accent-primary)] transition-all cursor-pointer text-left"
-            >
-              <Globe size={14} className="text-[var(--accent-primary)]" />
-              <div>
-                <div className="font-bold">OCR & Web Search</div>
-                <div className="text-[9px] font-normal text-[var(--text-secondary)]">Grounded Tavily web search</div>
-              </div>
-            </button>
           </div>
         )}
       </div>

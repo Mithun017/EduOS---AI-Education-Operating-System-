@@ -1,4 +1,8 @@
+import ast
 import logging
+import math
+import re
+import time
 import uuid
 import json
 import base64
@@ -12,15 +16,28 @@ from sqlalchemy.exc import IntegrityError
 
 from app.db.session import get_db
 from app.db.models import CanvasSession, CanvasObject, UserRole
-from app.core.security import get_current_token_payload
+from app.core.security import get_current_token_payload, get_active_teacher_from_payload
 from app.core.tenant import require_tenant_context
 from app.ai.orchestrator import AIOrchestrator, AIRequest, AIMessage
+from app.features.admin.telemetry import estimate_tokens, record_telemetry_event
 
 from pydantic import BaseModel, ConfigDict, Field
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/canvas", tags=["Canvas & Drawing System"])
+
+
+def _resolve_telemetry_teacher_email(
+    token_payload: Optional[dict],
+    explicit_teacher_email: Optional[str] = None,
+) -> Optional[str]:
+    active_email, _, _, _ = get_active_teacher_from_payload(token_payload)
+    # If a room token carries an expired active_teacher_exp, ignore stale client teacher_email
+    if token_payload and token_payload.get("active_teacher_exp") is not None and active_email is None:
+        return None
+    cleaned = (explicit_teacher_email or "").strip().lower()
+    return cleaned or active_email
 
 # Pydantic Schemas
 class CanvasObjectSchema(BaseModel):
@@ -48,9 +65,18 @@ class CanvasObjectsBatchRequest(BaseModel):
 class RecognizeFormulaRequest(BaseModel):
     strokes_json: Optional[str] = None
     image_base64: Optional[str] = None # Base64 PNG image of selection area
+    mode: Optional[str] = "auto" # auto | math | text | diagram
 
 class RecognizeFormulaResponse(BaseModel):
     formula_text: str
+    content_type: str = "handwritten_text"
+    transcription: Optional[str] = None
+    latex: Optional[str] = None
+    plottable_expression: Optional[str] = None
+    summary: Optional[str] = None
+    concepts: List[str] = []
+    detected_language: str = "en"
+    provider_used: Optional[str] = None
 
 class PlotRequest(BaseModel):
     formula_text: str
@@ -72,7 +98,7 @@ async def get_or_create_canvas_session(
     institution_id = tenant_id
     user_id = token_payload.get("sub")
 
-    # Look for existing canvas session
+    # Look for existing canvas session (tolerates duplicate rows created by concurrent mounts)
     query = select(CanvasSession).where(
         CanvasSession.institution_id == institution_id,
         CanvasSession.topic_id == topic_id,
@@ -83,8 +109,9 @@ async def get_or_create_canvas_session(
     else:
         query = query.where(CanvasSession.conversation_id.is_(None))
 
+    query = query.order_by(CanvasSession.updated_at.desc(), CanvasSession.created_at.desc())
     result = await db.execute(query)
-    session_obj = result.scalar_one_or_none()
+    session_obj = result.scalars().first()
 
     if not session_obj:
         # Create new canvas session
@@ -258,10 +285,9 @@ async def save_canvas_objects(
 
 def analyze_canvas_strokes(strokes_data: List[Dict[str, Any]]) -> Optional[str]:
     """
-    Analyzes stroke geometries to detect 2D Coordinate Axis graphs with lines/curves
-    or handwritten equations (y = x, x = y, y = x^2).
+    Analyzes stroke geometries to detect 2D Coordinate Axis graphs with explicit diagonal lines.
     """
-    if not strokes_data:
+    if not strokes_data or len(strokes_data) < 3:
         return None
 
     has_vertical_axis = False
@@ -278,11 +304,11 @@ def analyze_canvas_strokes(strokes_data: List[Dict[str, Any]]) -> Optional[str]:
                 geom = json.loads(geom_str)
                 dx = abs(geom.get("x2", 0) - geom.get("x1", 0))
                 dy = abs(geom.get("y2", 0) - geom.get("y1", 0))
-                if dy > 40 and dx < 30:
+                if dy > 60 and dx < 20:
                     has_vertical_axis = True
-                elif dx > 40 and dy < 30:
+                elif dx > 60 and dy < 20:
                     has_horizontal_axis = True
-                elif dx > 30 and dy > 30:
+                elif dx > 40 and dy > 40:
                     has_diagonal_line = True
             except Exception:
                 pass
@@ -296,89 +322,352 @@ def analyze_canvas_strokes(strokes_data: List[Dict[str, Any]]) -> Optional[str]:
                     if xs and ys:
                         dx = max(xs) - min(xs)
                         dy = max(ys) - min(ys)
-                        if dy > 60 and dx < 45:
+                        if dy > 80 and dx < 25:
                             has_vertical_axis = True
-                        elif dx > 60 and dy < 45:
+                        elif dx > 80 and dy < 25:
                             has_horizontal_axis = True
-                        elif dx > 35 and dy > 35:
+                        elif dx > 50 and dy > 50:
                             has_diagonal_line = True
             except Exception:
                 pass
 
-    if (has_vertical_axis or has_horizontal_axis) and (has_diagonal_line or len(strokes_data) >= 3):
+    if has_vertical_axis and has_horizontal_axis and has_diagonal_line:
         return "y = x"
 
     return None
+
+def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Extract and parse the first JSON object from model output, tolerating markdown fences."""
+    if not raw_text:
+        return None
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return None
+    return None
+
+
+def _summarize_stroke_context(strokes_data: List[Dict[str, Any]]) -> str:
+    """Summarize stroke and shape counts to give vision models spatial context."""
+    if not strokes_data:
+        return ""
+    stroke_count = 0
+    shape_counts: Dict[str, int] = {}
+    text_snippets: List[str] = []
+    for item in strokes_data:
+        obj_type = item.get("type")
+        rec_as = item.get("recognized_as")
+        if obj_type == "stroke":
+            stroke_count += 1
+        elif obj_type == "shape" and rec_as:
+            shape_counts[rec_as] = shape_counts.get(rec_as, 0) + 1
+        elif obj_type == "text":
+            try:
+                geom = json.loads(item.get("geometry_json", "{}"))
+                if geom.get("text"):
+                    text_snippets.append(str(geom["text"]))
+            except Exception:
+                pass
+    parts = [f"{stroke_count} freehand strokes"]
+    if shape_counts:
+        parts.append("shapes: " + ", ".join(f"{v}x {k}" for k, v in shape_counts.items()))
+    if text_snippets:
+        parts.append("typed labels: " + "; ".join(text_snippets[:5]))
+    return "Canvas telemetry: " + "; ".join(parts)
+
+
+async def _run_vision_ocr(
+    orchestrator: AIOrchestrator,
+    tenant_id: str,
+    image_base64: Optional[str],
+    strokes_json: Optional[str],
+    mode: str = "auto"
+) -> RecognizeFormulaResponse:
+    """Universal multimodal handwriting, equation, diagram, and multi-language OCR engine."""
+    strokes_data: List[Dict[str, Any]] = []
+    if strokes_json:
+        try:
+            parsed_strokes = json.loads(strokes_json)
+            if isinstance(parsed_strokes, list):
+                strokes_data = parsed_strokes
+        except Exception:
+            pass
+
+    heuristic_result = analyze_canvas_strokes(strokes_data)
+    telemetry_hint = _summarize_stroke_context(strokes_data)
+
+    system_prompt = (
+        "You are an ultra-accurate multimodal AI Handwriting OCR, Mathematical Equation Parser, "
+        "Scientific Diagram Interpreter, and Multilingual Whiteboard Transcription Engine.\n"
+        "You must read WHATEVER a human wrote or drew on the whiteboard with near-100% fidelity:\n"
+        "1. Handwritten text in any style (neat, messy, cursive, slanted, multi-line notes, lists, abbreviations, greetings, or non-English scripts).\n"
+        "2. Mathematical, physics, and engineering notation (equations like 'A = B', 'y = 2x + 1', 'E = mc^2', fractions, integrals, matrices, Greek letters, inequalities, units).\n"
+        "3. Chemistry formulas, reactions, and molecular sketches (e.g. 'H2O', '2H2 + O2 -> 2H2O').\n"
+        "4. Hand-drawn 2D coordinate plots/curves (infer the mathematical expression if axes + curve are drawn).\n"
+        "5. Diagrams, flowcharts, circuits, geometry figures with labels, Venn diagrams, or tables (transcribe all labels AND relationships).\n\n"
+        "Return ONLY a single raw valid JSON object (no markdown fences) with these exact keys:\n"
+        "{\n"
+        '  "formula_text": "Concise exact primary transcription, equation, or diagram title (e.g. \'A = B\', \'y = x^2 - 4x + 3\', \'Photosynthesis Light Reaction\')",\n'
+        '  "content_type": "One of: math_equation | handwritten_text | diagram | graph_plot | chemistry | table | mixed",\n'
+        '  "transcription": "Complete verbatim multi-line transcription of all text, labels, and equations visible",\n'
+        '  "latex": "Clean LaTeX string if math/chemistry/physics, otherwise null",\n'
+        '  "plottable_expression": "If and ONLY if it can be plotted as y = f(x) in mathjs (e.g. \'x^2 - 4*x + 3\', \'sin(x)\', \'2*x + 1\'), provide the right-hand-side expression; otherwise null (do NOT invent a plot for non-numeric text like \'A = B\' or words)",\n'
+        '  "summary": "1-2 clear sentences explaining what the human wrote or drew and its educational meaning",\n'
+        '  "concepts": ["Up to 4 concise topic/concept keywords suitable for study or web search"],\n'
+        '  "detected_language": "ISO code like \'en\', \'hi\', \'es\', or \'math\'"\n'
+        "}"
+    )
+
+    user_content = (
+        f"Mode: {mode}. Carefully inspect the whiteboard image and transcribe everything the human wrote or drew. "
+        f"{telemetry_hint}"
+    ).strip()
+
+    req = AIRequest(
+        messages=[AIMessage(role="user", content=user_content, image_base64=image_base64)],
+        system_prompt=system_prompt,
+        temperature=0.0,
+        max_tokens=1500,
+        institution_id=tenant_id,
+        image_base64=image_base64,
+        disable_thinking=False
+    )
+
+    result_text = ""
+    provider_used: Optional[str] = None
+    try:
+        async for chunk in orchestrator.generate_stream(req):
+            if chunk.text:
+                result_text += chunk.text
+            if chunk.provider_name:
+                provider_used = chunk.provider_name
+    except Exception as e:
+        logger.warning(f"Error during OCR recognition: {e}")
+
+    parsed = _extract_json_object(result_text)
+    if parsed and parsed.get("formula_text"):
+        primary = str(parsed.get("formula_text", "")).strip()
+        transcription = str(parsed.get("transcription") or primary).strip()
+        plottable = parsed.get("plottable_expression")
+        if isinstance(plottable, str):
+            plottable = plottable.strip() or None
+        else:
+            plottable = None
+        concepts_raw = parsed.get("concepts")
+        concepts = [str(c).strip() for c in concepts_raw if str(c).strip()][:5] if isinstance(concepts_raw, list) else []
+        return RecognizeFormulaResponse(
+            formula_text=primary,
+            content_type=str(parsed.get("content_type") or "handwritten_text"),
+            transcription=transcription,
+            latex=parsed.get("latex") if isinstance(parsed.get("latex"), str) else None,
+            plottable_expression=plottable,
+            summary=str(parsed.get("summary") or "").strip() or None,
+            concepts=concepts,
+            detected_language=str(parsed.get("detected_language") or "en"),
+            provider_used=provider_used,
+        )
+
+    cleaned_text = (
+        result_text.strip()
+        .replace("```latex", "")
+        .replace("```json", "")
+        .replace("```", "")
+        .strip('"')
+        .strip()
+    )
+
+    if not cleaned_text or cleaned_text.lower() in ["none", "null", "undefined", "scribble", "scribbles", "random scribble"]:
+        cleaned_text = heuristic_result or "Handwritten Notes"
+
+    return RecognizeFormulaResponse(
+        formula_text=cleaned_text,
+        content_type="graph_plot" if heuristic_result else "handwritten_text",
+        transcription=cleaned_text,
+        plottable_expression=heuristic_result.replace("y =", "").strip() if heuristic_result else None,
+        provider_used=provider_used,
+    )
+
 
 @router.post("/{session_id}/recognize-formula", response_model=RecognizeFormulaResponse)
 async def recognize_formula(
     session_id: str,
     payload: RecognizeFormulaRequest,
     tenant_id: str = Depends(require_tenant_context),
-    token_payload: dict = Depends(get_current_token_payload)
+    token_payload: dict = Depends(get_current_token_payload),
+    db: AsyncSession = Depends(get_db),
 ):
+    started = time.time()
     orchestrator = AIOrchestrator()
+    result = await _run_vision_ocr(
+        orchestrator=orchestrator,
+        tenant_id=tenant_id,
+        image_base64=payload.image_base64,
+        strokes_json=payload.strokes_json,
+        mode=payload.mode or "auto",
+    )
+    latency_ms = max(1, int((time.time() - started) * 1000))
+    prompt_toks = (256 if payload.image_base64 else 0) + estimate_tokens(payload.strokes_json or "") + 180
+    comp_toks = estimate_tokens(result.transcription or result.formula_text) + estimate_tokens(result.summary)
+    rec_teacher_email = _resolve_telemetry_teacher_email(token_payload)
+    await record_telemetry_event(
+        institution_id=tenant_id,
+        category="ai_canvas",
+        action="recognize_formula",
+        session=db,
+        user_id=(token_payload or {}).get("sub"),
+        user_name=(token_payload or {}).get("room_number") or (token_payload or {}).get("full_name"),
+        user_role=(token_payload or {}).get("role"),
+        provider_used=result.provider_used or "nvidia_nim",
+        prompt_tokens=prompt_toks,
+        completion_tokens=comp_toks,
+        latency_ms=latency_ms,
+        metadata={
+            "session_id": session_id,
+            "content_type": result.content_type,
+            **({"room_number": (token_payload or {}).get("room_number")} if (token_payload or {}).get("room_number") else {}),
+            **({"teacher_email": rec_teacher_email} if rec_teacher_email else {}),
+        },
+    )
+    return result
 
-    strokes_data = []
-    if payload.strokes_json:
+
+_SAFE_MATH_FUNCS = {
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "asin": math.asin,
+    "acos": math.acos,
+    "atan": math.atan,
+    "sinh": math.sinh,
+    "cosh": math.cosh,
+    "tanh": math.tanh,
+    "sqrt": math.sqrt,
+    "abs": abs,
+    "log": math.log,
+    "log10": math.log10,
+    "exp": math.exp,
+    "floor": math.floor,
+    "ceil": math.ceil,
+}
+_SAFE_MATH_CONSTS = {"pi": math.pi, "e": math.e}
+_ALLOWED_BIN_OPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+    ast.Pow: lambda a, b: a ** b,
+    ast.Mod: lambda a, b: a % b,
+}
+
+
+def _eval_math_ast(node: ast.AST, x_val: float) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_math_ast(node.body, x_val)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        ident = node.id.lower()
+        if ident == "x":
+            return float(x_val)
+        if ident in _SAFE_MATH_CONSTS:
+            return _SAFE_MATH_CONSTS[ident]
+        raise ValueError(f"Unsupported identifier: {node.id}")
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _eval_math_ast(node.operand, x_val)
+        return val if isinstance(node.op, ast.UAdd) else -val
+    if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BIN_OPS:
+        left = _eval_math_ast(node.left, x_val)
+        right = _eval_math_ast(node.right, x_val)
+        if isinstance(node.op, ast.Pow) and abs(right) > 100:
+            raise ValueError("Exponent out of bounds")
+        return float(_ALLOWED_BIN_OPS[type(node.op)](left, right))
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn = _SAFE_MATH_FUNCS.get(node.func.id.lower())
+        if fn and len(node.args) == 1 and not node.keywords:
+            return float(fn(_eval_math_ast(node.args[0], x_val)))
+        raise ValueError(f"Unsupported function: {node.func.id}")
+    raise ValueError("Unsupported math syntax")
+
+
+def _prepare_plottable_expression(formula_text: str) -> str:
+    raw = (formula_text or "").strip()
+    if "=" in raw:
+        parts = raw.split("=")
+        lhs = parts[0].strip().lower()
+        if lhs not in ("y", "f(x)", "g(x)", "h(x)"):
+            raise ValueError("Equation must express y or f(x) in terms of x")
+        raw = parts[-1].strip()
+    # Normalize ^ power and implicit multiplication like 2x -> 2*x or 2(x+1) -> 2*(x+1)
+    normalized = raw.replace("^", "**")
+    normalized = re.sub(r"(\d)([a-zA-Z(])", r"\1*\2", normalized)
+    normalized = re.sub(r"(\))(\d|[a-zA-Z(])", r"\1*\2", normalized)
+    return normalized
+
+
+@router.post("/{session_id}/plot", response_model=PlotResponse)
+async def plot_formula(
+    session_id: str,
+    payload: PlotRequest,
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+):
+    """Safely evaluate a mathematical expression f(x) over [-8, 8] and return chart-ready points."""
+    try:
+        expr = _prepare_plottable_expression(payload.formula_text)
+        if not expr:
+            raise HTTPException(status_code=400, detail="Formula text is required")
+        parsed = ast.parse(expr, mode="eval")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except SyntaxError:
+        raise HTTPException(status_code=400, detail="Invalid mathematical expression")
+
+    labels: List[str] = []
+    values: List[float] = []
+    x = -8.0
+    while x <= 8.0 + 1e-9:
         try:
-            strokes_data = json.loads(payload.strokes_json)
+            y_val = _eval_math_ast(parsed, x)
+            if math.isfinite(y_val):
+                labels.append(f"{x:g}")
+                values.append(round(y_val, 4))
         except Exception:
             pass
+        x += 0.5
 
-    heuristic_result = analyze_canvas_strokes(strokes_data)
+    if len(values) < 2:
+        raise HTTPException(status_code=400, detail="Expression did not produce enough finite points to plot")
 
-    system_prompt = (
-        "You are an expert AI handwriting OCR, mathematical equation, and 2D coordinate graph visual recognition assistant.\n"
-        "Analyze the canvas input image or stroke data:\n"
-        "1. If it shows a 2D coordinate graph with vertical/horizontal axes and a linear line or curve (e.g. x=y, y=x, y=2x, y=x^2), extract and return the EXACT mathematical expression (e.g. 'y = x' or 'x = y' or 'y = x^2').\n"
-        "2. If it shows handwritten mathematical expressions or equations, return the exact formula.\n"
-        "3. If it contains human natural language text or keywords, return the plain text.\n\n"
-        "Return ONLY raw plain text formula/words. Do NOT wrap in markdown code blocks. Do NOT return 'Random scribble lines' when graph axes, linear lines, or handwritten equations/letters are present."
+    return PlotResponse(
+        chart_type="line",
+        labels=labels,
+        series=[{"name": payload.formula_text.strip(), "data": values}],
     )
-
-    user_content = ""
-    if payload.image_base64:
-        user_content = f"Here is the base64 PNG image of canvas content: data:image/png;base64,{payload.image_base64[:100]}... Analyze graph axes, linear curves, handwritten equations (e.g. x=y, y=x), or text."
-    elif payload.strokes_json:
-        user_content = f"Here is the stroke coordinate JSON data from the canvas: {payload.strokes_json[:500]}... Extract formula, 2D graph equation, or readable handwriting text."
-    else:
-        if heuristic_result:
-            return RecognizeFormulaResponse(formula_text=heuristic_result)
-        return RecognizeFormulaResponse(formula_text="y = x")
-
-    req = AIRequest(
-        messages=[AIMessage(role="user", content=user_content)],
-        system_prompt=system_prompt,
-        temperature=0.0,
-        max_tokens=60,
-        institution_id=tenant_id
-    )
-
-    result_text = ""
-    try:
-        async for chunk in orchestrator.generate_stream(req):
-            result_text += chunk.text
-    except Exception as e:
-        logger.warning(f"Error during OCR recognition: {e}")
-
-    cleaned_text = result_text.strip().replace("```latex", "").replace("```json", "").replace("```", "").strip()
-    if not cleaned_text or "scribble" in cleaned_text.lower() or "error" in cleaned_text.lower():
-        cleaned_text = heuristic_result if heuristic_result else "y = x"
-
-    # Normalize equation if needed (e.g. x=y -> y = x)
-    if cleaned_text.lower().replace(" ", "") in ["x=y", "y=x"]:
-        cleaned_text = "y = x"
-
-    return RecognizeFormulaResponse(formula_text=cleaned_text)
 
 from app.rag.tavily_client import IsolatedTavilyClient
 
 class CanvasWebSearchRequest(BaseModel):
     query: str
+    image_base64: Optional[str] = None
+    strokes_json: Optional[str] = None
 
 class CanvasVisualizeRequest(BaseModel):
     text: str
+    image_base64: Optional[str] = None
+    strokes_json: Optional[str] = None
 
 class CanvasGraphGenerateRequest(BaseModel):
     topic: str
@@ -386,11 +675,30 @@ class CanvasGraphGenerateRequest(BaseModel):
 @router.post("/web-search")
 async def canvas_web_search(
     payload: CanvasWebSearchRequest,
-    tenant_id: str = Depends(require_tenant_context)
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+    db: AsyncSession = Depends(get_db),
 ):
+    orchestrator = AIOrchestrator()
     query = payload.query.strip()
+    ocr_info: Optional[RecognizeFormulaResponse] = None
+
+    if payload.image_base64:
+        ocr_info = await _run_vision_ocr(
+            orchestrator=orchestrator,
+            tenant_id=tenant_id,
+            image_base64=payload.image_base64,
+            strokes_json=payload.strokes_json,
+            mode="auto"
+        )
+        if ocr_info.formula_text and ocr_info.formula_text != "Handwritten Notes":
+            query = ocr_info.formula_text
+            if ocr_info.concepts and len(query) < 8:
+                query = f"{query} ({', '.join(ocr_info.concepts[:2])})"
+
     if "scribble" in query.lower() or "random" in query.lower():
         return {
+            "recognized_text": query,
             "title": "Handwritten Scribbles Detected",
             "summary": "The selected canvas strokes contain freehand scribble lines rather than structured search keywords.",
             "key_points": [
@@ -404,32 +712,65 @@ async def canvas_web_search(
     tavily = IsolatedTavilyClient()
     results = tavily.search_external_resources(query, max_results=3)
 
-    orchestrator = AIOrchestrator()
-    prompt = f"Summarize web research for topic '{query}'. Results: {json.dumps(results)}"
+    ocr_context = ""
+    if ocr_info:
+        ocr_context = f"Handwriting OCR transcription: '{ocr_info.transcription or ocr_info.formula_text}'. Type: {ocr_info.content_type}. Summary: {ocr_info.summary or ''}. "
+
+    prompt = f"{ocr_context}Summarize web research for topic '{query}'. Web Results: {json.dumps(results)}"
     req = AIRequest(
         messages=[AIMessage(role="user", content=prompt)],
-        system_prompt="You are an AI research assistant. Provide a structured research response with keys: 'title', 'summary', 'key_points' (list of 3 points), 'sources' (list of titles and URLs). Return ONLY raw valid JSON.",
+        system_prompt="You are an AI research assistant. Provide a structured research response with keys: 'title', 'summary', 'key_points' (list of 3 concise educational points), 'sources' (list of titles and URLs). Return ONLY raw valid JSON.",
         temperature=0.2,
-        max_tokens=400,
+        max_tokens=1024,
         institution_id=tenant_id
     )
     result_text = ""
+    ws_provider = None
+    ws_pt = 0
+    ws_ct = 0
+    ws_lat = None
+    ws_started = time.time()
     async for chunk in orchestrator.generate_stream(req):
         result_text += chunk.text
+        if chunk.provider_name:
+            ws_provider = chunk.provider_name
+        if chunk.prompt_tokens:
+            ws_pt = max(ws_pt, chunk.prompt_tokens)
+        if chunk.completion_tokens:
+            ws_ct = max(ws_ct, chunk.completion_tokens)
+        if chunk.latency_ms:
+            ws_lat = chunk.latency_ms
+    ws_teacher_email = _resolve_telemetry_teacher_email(token_payload)
+    await record_telemetry_event(
+        institution_id=tenant_id,
+        category="ai_canvas",
+        action="web_search",
+        session=db,
+        user_id=(token_payload or {}).get("sub"),
+        user_name=(token_payload or {}).get("room_number") or (token_payload or {}).get("full_name"),
+        user_role=(token_payload or {}).get("role"),
+        provider_used=ws_provider or "nvidia_nim",
+        prompt_tokens=ws_pt or (estimate_tokens(prompt) + (256 if payload.image_base64 else 0)),
+        completion_tokens=ws_ct or estimate_tokens(result_text),
+        latency_ms=ws_lat or max(1, int((time.time() - ws_started) * 1000)),
+        metadata={
+            "query": query[:80],
+            **({"room_number": (token_payload or {}).get("room_number")} if (token_payload or {}).get("room_number") else {}),
+            **({"teacher_email": ws_teacher_email} if ws_teacher_email else {}),
+        },
+    )
 
-    try:
-        data = json.loads(result_text.strip().replace("```json", "").replace("```", "").strip())
-    except Exception:
-        data = {
-            "title": f"Web Research: {query}",
-            "summary": f"Latest web research and educational insights for {query}.",
-            "key_points": [
-                f"Core mathematical & theoretical principles of {query}",
-                "Academic applications & vector representations in 2D coordinate spaces",
-                "Practical industry & scientific graph implementations"
-            ],
-            "sources": []
-        }
+    data = _extract_json_object(result_text) or {
+        "title": f"Web Research: {query}",
+        "summary": ocr_info.summary if (ocr_info and ocr_info.summary) else f"Latest web research and educational insights for {query}.",
+        "key_points": [
+            f"Core mathematical & theoretical principles of {query}",
+            "Academic applications & formal definitions",
+            "Practical problem-solving & real-world examples"
+        ],
+        "sources": []
+    }
+    data["recognized_text"] = ocr_info.transcription if (ocr_info and ocr_info.transcription) else query
 
     q_encoded = urllib.parse.quote(query)
     yt_search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query + ' tutorial explanation')}"
@@ -463,9 +804,24 @@ async def canvas_web_search(
 @router.post("/visualize")
 async def canvas_visualize_concept(
     payload: CanvasVisualizeRequest,
-    tenant_id: str = Depends(require_tenant_context)
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+    db: AsyncSession = Depends(get_db),
 ):
-    topic = payload.text.strip()
+    raw_topic = payload.text.strip()
+    topic = raw_topic
+
+    # Strip any leaked prompt or boilerplate text
+    if "transcribe" in topic.lower() or "canvas drawing" in topic.lower() or "here is an explanation" in topic.lower():
+        if "for **" in topic and "**" in topic.split("for **")[1]:
+            extracted = topic.split("for **")[1].split("**")[0].strip()
+            topic = extracted if len(extracted) < 40 else "Whiteboard Concept"
+        else:
+            topic = "Whiteboard Notes"
+
+    if len(topic) > 80:
+        topic = topic[:70].strip()
+
     if "scribble" in topic.lower() or "random" in topic.lower():
         return {
             "concept_title": "Handwritten Scribble Analysis",
@@ -479,29 +835,92 @@ async def canvas_visualize_concept(
         }
 
     orchestrator = AIOrchestrator()
-    prompt = f"Analyze definition and create visual breakdown card for: '{topic}'"
-    req = AIRequest(
-        messages=[AIMessage(role="user", content=prompt)],
-        system_prompt="You are an AI conceptual visualizer. Return raw valid JSON with keys: 'concept_title', 'definition', 'real_world_analogy', 'components' (array of 3 component objects with 'name' and 'role').",
-        temperature=0.2,
-        max_tokens=400,
-        institution_id=tenant_id
+    system_prompt = (
+        "You are an expert AI teacher, multimodal whiteboard interpreter, and visual concept breakdown assistant.\n"
+        "If an image is attached, FIRST read and understand every handwritten word, equation (e.g. 'A = B', 'y = x^2'), "
+        "chemical formula, or drawn diagram in the image directly. Even simple equations like 'A = B' represent rich concepts "
+        "(e.g. Mathematical Equality / Equivalence Relation / Variable Assignment).\n"
+        "Return ONLY raw valid JSON with exactly these keys:\n"
+        "- 'recognized_text': Exact transcription of what is written/drawn on the canvas\n"
+        "- 'concept_title': Clean, specific title reflecting the exact content (e.g. 'Equality & Equivalence (A = B)' or 'Photosynthesis')\n"
+        "- 'definition': 1-2 sentence crystal-clear, student-friendly explanation tailored to what was written/drawn\n"
+        "- 'real_world_analogy': Memorable, intuitive real-world analogy starting with 'Analogy: ...'\n"
+        "- 'components': List of exactly 3 structural components specific to this concept, each with:\n"
+        "    - 'name': Component or phase title\n"
+        "    - 'role': 1 clear sentence explaining its purpose\n"
+        "Do NOT output markdown code blocks or backticks. Return raw valid JSON only."
     )
+
+    if payload.image_base64:
+        prompt = (
+            f"Analyze the attached whiteboard image directly (hint text if any: '{topic}'). "
+            "Read whatever the human wrote or drew and create a tailored student-friendly visual breakdown card."
+        )
+        req = AIRequest(
+            messages=[AIMessage(role="user", content=prompt, image_base64=payload.image_base64)],
+            system_prompt=system_prompt,
+            temperature=0.2,
+            max_tokens=1500,
+            institution_id=tenant_id,
+            image_base64=payload.image_base64,
+        )
+    else:
+        prompt = f"Analyze definition, practical intuition, and create a student-friendly visual breakdown card for: '{topic}'"
+        req = AIRequest(
+            messages=[AIMessage(role="user", content=prompt)],
+            system_prompt=system_prompt,
+            temperature=0.2,
+            max_tokens=1024,
+            institution_id=tenant_id
+        )
+
     result_text = ""
+    vis_provider = None
+    vis_pt = 0
+    vis_ct = 0
+    vis_lat = None
+    vis_started = time.time()
     async for chunk in orchestrator.generate_stream(req):
         result_text += chunk.text
+        if chunk.provider_name:
+            vis_provider = chunk.provider_name
+        if chunk.prompt_tokens:
+            vis_pt = max(vis_pt, chunk.prompt_tokens)
+        if chunk.completion_tokens:
+            vis_ct = max(vis_ct, chunk.completion_tokens)
+        if chunk.latency_ms:
+            vis_lat = chunk.latency_ms
+    vis_teacher_email = _resolve_telemetry_teacher_email(token_payload)
+    await record_telemetry_event(
+        institution_id=tenant_id,
+        category="ai_canvas",
+        action="visualize",
+        session=db,
+        user_id=(token_payload or {}).get("sub"),
+        user_name=(token_payload or {}).get("room_number") or (token_payload or {}).get("full_name"),
+        user_role=(token_payload or {}).get("role"),
+        provider_used=vis_provider or "nvidia_nim",
+        prompt_tokens=vis_pt or (estimate_tokens(prompt) + (256 if payload.image_base64 else 0)),
+        completion_tokens=vis_ct or estimate_tokens(result_text),
+        latency_ms=vis_lat or max(1, int((time.time() - vis_started) * 1000)),
+        metadata={
+            "topic": topic[:80],
+            **({"room_number": (token_payload or {}).get("room_number")} if (token_payload or {}).get("room_number") else {}),
+            **({"teacher_email": vis_teacher_email} if vis_teacher_email else {}),
+        },
+    )
 
-    try:
-        data = json.loads(result_text.strip().replace("```json", "").replace("```", "").strip())
-    except Exception:
+    data = _extract_json_object(result_text)
+    if not data:
         data = {
+            "recognized_text": topic,
             "concept_title": topic,
-            "definition": f"Detailed concept analysis for '{topic}'.",
-            "real_world_analogy": f"Analogy: Think of {topic} like a structured system processing inputs to produce outputs.",
+            "definition": f"Core educational concept analysis for '{topic}'.",
+            "real_world_analogy": f"Analogy: Think of {topic} like a structured system connecting starting inputs to meaningful results.",
             "components": [
-                {"name": f"{topic} Foundations", "role": "Core architectural principles"},
-                {"name": f"{topic} Execution Engine", "role": "Operational workflows and mechanics"},
-                {"name": f"{topic} Real-World Output", "role": "Delivers calibrated results"}
+                {"name": f"{topic} Foundations", "role": "Core starting principles and definitions"},
+                {"name": f"{topic} Mechanics", "role": "Primary operational workflow and interactions"},
+                {"name": f"{topic} Practical Impact", "role": "Real-world application and key takeaways"}
             ]
         }
     return data
@@ -509,7 +928,9 @@ async def canvas_visualize_concept(
 @router.post("/knowledge-graph")
 async def generate_3d_knowledge_graph(
     payload: CanvasGraphGenerateRequest,
-    tenant_id: str = Depends(require_tenant_context)
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+    db: AsyncSession = Depends(get_db),
 ):
     topic = payload.topic.strip()
     orchestrator = AIOrchestrator()
@@ -559,8 +980,40 @@ async def generate_3d_knowledge_graph(
     )
 
     result_text = ""
+    kg_provider = None
+    kg_pt = 0
+    kg_ct = 0
+    kg_lat = None
+    kg_started = time.time()
     async for chunk in orchestrator.generate_stream(req):
         result_text += chunk.text
+        if chunk.provider_name:
+            kg_provider = chunk.provider_name
+        if chunk.prompt_tokens:
+            kg_pt = max(kg_pt, chunk.prompt_tokens)
+        if chunk.completion_tokens:
+            kg_ct = max(kg_ct, chunk.completion_tokens)
+        if chunk.latency_ms:
+            kg_lat = chunk.latency_ms
+    kg_teacher_email = _resolve_telemetry_teacher_email(token_payload)
+    await record_telemetry_event(
+        institution_id=tenant_id,
+        category="ai_canvas",
+        action="knowledge_graph",
+        session=db,
+        user_id=(token_payload or {}).get("sub"),
+        user_name=(token_payload or {}).get("room_number") or (token_payload or {}).get("full_name"),
+        user_role=(token_payload or {}).get("role"),
+        provider_used=kg_provider or "nvidia_nim",
+        prompt_tokens=kg_pt or estimate_tokens(prompt),
+        completion_tokens=kg_ct or estimate_tokens(result_text),
+        latency_ms=kg_lat or max(1, int((time.time() - kg_started) * 1000)),
+        metadata={
+            "topic": topic[:80],
+            **({"room_number": (token_payload or {}).get("room_number")} if (token_payload or {}).get("room_number") else {}),
+            **({"teacher_email": kg_teacher_email} if kg_teacher_email else {}),
+        },
+    )
 
     raw_json = None
     try:
@@ -796,3 +1249,216 @@ async def generate_3d_knowledge_graph(
         "edges": edges,
         "roadmap": roadmap
     }
+
+
+class CanvasAskRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    role: str = "student"
+    topic_name: Optional[str] = None
+    image_base64: Optional[str] = None
+    strokes_json: Optional[str] = None
+    room_number: Optional[str] = None
+    teacher_email: Optional[str] = None
+
+
+class CanvasAskResponse(BaseModel):
+    answer: str
+    board_summary: Optional[str] = None
+    key_points: List[str] = []
+    follow_up_suggestions: List[str] = []
+    analyzed_canvas: bool = False
+    provider_used: Optional[str] = None
+
+
+def _extract_board_text_context(strokes_json: Optional[str]) -> str:
+    if not strokes_json:
+        return ""
+    try:
+        items = json.loads(strokes_json)
+        if not isinstance(items, list):
+            return ""
+    except Exception:
+        return ""
+
+    telemetry = _summarize_stroke_context(items)
+    extracted_items: List[str] = []
+    for item in items:
+        obj_type = item.get("type")
+        geom_raw = item.get("geometry_json")
+        if not geom_raw:
+            continue
+        try:
+            geom = json.loads(geom_raw)
+        except Exception:
+            continue
+        if obj_type == "formula":
+            title = geom.get("title") or geom.get("latex") or geom.get("text")
+            summary = geom.get("summary")
+            if title and summary:
+                extracted_items.append(f"{title}: {summary}")
+            elif title:
+                extracted_items.append(str(title))
+        elif obj_type == "text" and geom.get("text"):
+            extracted_items.append(str(geom["text"]))
+
+    parts = [p for p in [telemetry, ("Board notes: " + " | ".join(extracted_items[:8])) if extracted_items else ""] if p]
+    return "\n".join(parts)
+
+
+@router.post("/ask-about-canvas", response_model=CanvasAskResponse)
+async def ask_about_canvas(
+    payload: CanvasAskRequest,
+    token_payload: dict = Depends(get_current_token_payload),
+    db: AsyncSession = Depends(get_db),
+):
+    """Analyze the current whiteboard canvas (image + vector/formula objects) and answer a student or teacher question."""
+    tenant_id = (token_payload or {}).get("institution_id") or "demo-inst-001"
+    orchestrator = AIOrchestrator()
+    board_context = _extract_board_text_context(payload.strokes_json)
+    has_canvas = bool(payload.image_base64 or board_context)
+    role_label = "teacher preparing explanations" if payload.role == "teacher" else "student learning in class"
+
+    system_prompt = (
+        f"You are EduOS AI Assistant helping a {role_label}.\n"
+        "Inspect the provided whiteboard image (if attached) and board telemetry carefully to understand any equations, diagrams, handwriting, or notes on the canvas, and answer the user's question clearly and accurately.\n"
+        "Return ONLY a valid JSON object (no markdown fences) with these exact keys:\n"
+        "{\n"
+        '  "answer": "Clear, helpful, step-by-step explanation addressing the question in context of the board",\n'
+        '  "board_summary": "1 short sentence describing what is currently shown on the canvas (or null if canvas is empty)",\n'
+        '  "key_points": ["Up to 3 concise takeaway bullet points"],\n'
+        '  "follow_up_suggestions": ["Up to 3 short follow-up questions the user can tap next"]\n'
+        "}"
+    )
+
+    topic_line = f"Topic: {payload.topic_name}\n" if payload.topic_name else ""
+    ctx_line = f"{board_context}\n" if board_context else "No vector objects detected on canvas.\n"
+    user_prompt = f"{topic_line}{ctx_line}User Question: {payload.question.strip()}"
+
+    req = AIRequest(
+        messages=[AIMessage(role="user", content=user_prompt, image_base64=payload.image_base64)],
+        system_prompt=system_prompt,
+        temperature=0.25,
+        max_tokens=1400,
+        institution_id=tenant_id,
+        image_base64=payload.image_base64,
+        disable_thinking=False,
+    )
+
+    raw_text = ""
+    provider_used: Optional[str] = None
+    prompt_tokens = 0
+    completion_tokens = 0
+    latency_ms: Optional[int] = None
+    started_at = time.time()
+    try:
+        async for chunk in orchestrator.generate_stream(req):
+            if chunk.text:
+                raw_text += chunk.text
+            if chunk.provider_name:
+                provider_used = chunk.provider_name
+            if chunk.prompt_tokens:
+                prompt_tokens = max(prompt_tokens, chunk.prompt_tokens)
+            if chunk.completion_tokens:
+                completion_tokens = max(completion_tokens, chunk.completion_tokens)
+            if chunk.latency_ms:
+                latency_ms = chunk.latency_ms
+    except Exception as e:
+        logger.warning(f"ask_about_canvas stream error: {e}")
+
+    if latency_ms is None:
+        latency_ms = max(1, int((time.time() - started_at) * 1000))
+    if prompt_tokens == 0:
+        prompt_tokens = estimate_tokens(system_prompt) + estimate_tokens(user_prompt) + (256 if payload.image_base64 else 0)
+    if completion_tokens == 0:
+        completion_tokens = estimate_tokens(raw_text) or 40
+
+    ask_room = payload.room_number or (token_payload or {}).get("room_number")
+    ask_teacher = _resolve_telemetry_teacher_email(token_payload, payload.teacher_email)
+    await record_telemetry_event(
+        institution_id=tenant_id,
+        category="ai_canvas",
+        action="ask_about_canvas",
+        session=db,
+        user_id=(token_payload or {}).get("sub"),
+        user_name=ask_room or (token_payload or {}).get("full_name"),
+        user_role=(token_payload or {}).get("role") or payload.role,
+        provider_used=provider_used or "nvidia_nim",
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        latency_ms=latency_ms,
+        metadata={
+            "analyzed_canvas": has_canvas,
+            "topic_name": payload.topic_name,
+            **({"room_number": ask_room} if ask_room else {}),
+            **({"teacher_email": ask_teacher} if ask_teacher else {}),
+        },
+    )
+
+    parsed = _extract_json_object(raw_text)
+    if parsed and parsed.get("answer"):
+        kps = parsed.get("key_points")
+        fups = parsed.get("follow_up_suggestions")
+        return CanvasAskResponse(
+            answer=str(parsed["answer"]).strip(),
+            board_summary=str(parsed.get("board_summary")).strip() if parsed.get("board_summary") else None,
+            key_points=[str(x).strip() for x in kps if str(x).strip()][:4] if isinstance(kps, list) else [],
+            follow_up_suggestions=[str(x).strip() for x in fups if str(x).strip()][:3] if isinstance(fups, list) else [],
+            analyzed_canvas=has_canvas,
+            provider_used=provider_used,
+        )
+
+    cleaned = raw_text.strip().replace("```json", "").replace("```", "").strip()
+    if not cleaned:
+        cleaned = "I inspected the current topic and canvas. Please share a bit more detail or draw/write on the board so I can walk through it step by step."
+    return CanvasAskResponse(
+        answer=cleaned,
+        board_summary="Canvas context analyzed" if has_canvas else None,
+        key_points=[],
+        follow_up_suggestions=["Explain step by step", "Give a simple example", "Practice question"],
+        analyzed_canvas=has_canvas,
+        provider_used=provider_used,
+    )
+
+
+class CanvasTelemetryHeartbeatRequest(BaseModel):
+    topic_id: str = "dynamic-ai-scope"
+    duration_seconds: int = Field(default=30, ge=1, le=3600)
+    object_count: int = Field(default=0, ge=0)
+    strokes_added: int = Field(default=0, ge=0)
+    role: Optional[str] = None
+    room_number: Optional[str] = None
+    teacher_email: Optional[str] = None
+
+
+@router.post("/telemetry-heartbeat")
+async def record_canvas_heartbeat(
+    payload: CanvasTelemetryHeartbeatRequest,
+    token_payload: dict = Depends(get_current_token_payload),
+    db: AsyncSession = Depends(get_db),
+):
+    """Record active time spent and drawing activity on the whiteboard canvas."""
+    tenant_id = (token_payload or {}).get("institution_id") or "demo-inst-001"
+    user_id = (token_payload or {}).get("sub")
+    room_num = payload.room_number or (token_payload or {}).get("room_number")
+    teacher_email = _resolve_telemetry_teacher_email(token_payload, payload.teacher_email)
+    user_name = room_num or (token_payload or {}).get("full_name")
+    user_role = (token_payload or {}).get("role") or payload.role or "student"
+
+    await record_telemetry_event(
+        institution_id=tenant_id,
+        category="canvas_activity",
+        action="canvas_active_time",
+        session=db,
+        user_id=user_id,
+        user_name=user_name,
+        user_role=user_role,
+        duration_seconds=payload.duration_seconds,
+        metadata={
+            "topic_id": payload.topic_id,
+            "object_count": payload.object_count,
+            "strokes_added": payload.strokes_added,
+            **({"room_number": room_num} if room_num else {}),
+            **({"teacher_email": teacher_email} if teacher_email else {}),
+        },
+    )
+    return {"status": "recorded"}

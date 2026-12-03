@@ -39,7 +39,7 @@ class AIOrchestrator:
         }
         self.failure_threshold = 3
         self.cooldown_period_seconds = 60.0
-        self.provider_timeout_seconds = 3.0 # 3s streaming start timeout for fast responsiveness
+        self.provider_timeout_seconds = 25.0 # Allow vision + reasoning inference to complete reliably
 
     async def _check_rate_limit(self, institution_id: str):
         if not self.redis_client or not institution_id:
@@ -89,8 +89,15 @@ class AIOrchestrator:
         if request.institution_id:
             await self._check_rate_limit(request.institution_id)
 
+        requires_vision = bool(
+            request.image_base64 or any(m.image_base64 for m in request.messages)
+        )
         last_error = None
         for provider in self.providers:
+            if requires_vision and not getattr(provider, "supports_vision", True):
+                logger.info(f"Skipping non-vision provider {provider.name} for image request.")
+                continue
+
             if self._is_circuit_open(provider.name):
                 logger.info(f"Skipping provider {provider.name}: circuit breaker open.")
                 continue
@@ -102,20 +109,32 @@ class AIOrchestrator:
                     continue
 
                 logger.info(f"Attempting generation with provider: {provider.name}")
+                gen_started = time.time()
                 chunk_generator = provider.generate(request)
-                
+
                 # Get first chunk with timeout to ensure fast responsiveness
                 first_chunk = await asyncio.wait_for(
                     chunk_generator.__anext__(),
                     timeout=self.provider_timeout_seconds
                 )
-                
+
                 # First token arrived successfully! Yield first chunk
                 self._record_success(provider.name)
+                emitted_chars = len(first_chunk.text or "")
+                saw_final_usage = bool(first_chunk.is_final and (first_chunk.prompt_tokens or first_chunk.completion_tokens))
                 yield first_chunk
-                
+
                 # Yield remaining chunks from this provider
                 async for chunk in chunk_generator:
+                    emitted_chars += len(chunk.text or "")
+                    if chunk.is_final:
+                        saw_final_usage = bool(chunk.prompt_tokens or chunk.completion_tokens)
+                        if not saw_final_usage:
+                            prompt_chars = len(request.system_prompt or "") + sum(len(m.content or "") for m in request.messages)
+                            chunk.prompt_tokens = max(1, prompt_chars // 4) + (256 if requires_vision else 0)
+                            chunk.completion_tokens = max(1, emitted_chars // 4)
+                        if not chunk.latency_ms:
+                            chunk.latency_ms = int((time.time() - gen_started) * 1000)
                     yield chunk
 
                 # Successful stream completed! Return.
@@ -145,26 +164,25 @@ class AIOrchestrator:
                     return cat
 
         try:
-            groq_provider = GroqProvider()
-            if await groq_provider.health_check():
-                system_prompt = (
-                    f"You are a strict classifier. Categorize the user request into exactly one of these choices: "
-                    f"{', '.join(categories)}. Respond ONLY with the selected category name and nothing else."
-                )
-                req = AIRequest(
-                    messages=[AIMessage(role="user", content=prompt)],
-                    system_prompt=system_prompt,
-                    temperature=0.0,
-                    max_tokens=30
-                )
-                result_text = ""
-                async for chunk in groq_provider.generate(req):
-                    result_text += chunk.text
-                chosen = result_text.strip().lower()
-                for cat in categories:
-                    if cat.lower() in chosen:
-                        return cat
+            system_prompt = (
+                f"You are a strict classifier. Categorize the user request into exactly one of these choices: "
+                f"{', '.join(categories)}. Respond ONLY with the selected category name and nothing else."
+            )
+            req = AIRequest(
+                messages=[AIMessage(role="user", content=prompt)],
+                system_prompt=system_prompt,
+                temperature=0.0,
+                max_tokens=30,
+                disable_thinking=True
+            )
+            result_text = ""
+            async for chunk in self.generate_stream(req):
+                result_text += chunk.text
+            chosen = result_text.strip().lower()
+            for cat in categories:
+                if cat.lower() in chosen:
+                    return cat
         except Exception as e:
-            logger.debug(f"Groq intent classification notice: {e}")
+            logger.debug(f"Intent classification notice: {e}")
 
         return categories[0]

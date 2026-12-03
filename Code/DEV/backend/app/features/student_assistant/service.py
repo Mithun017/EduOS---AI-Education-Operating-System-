@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Dict, Any, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_
@@ -8,6 +9,7 @@ from app.rag.retrieval import retrieve_relevant_chunks
 from app.ai.orchestrator import AIOrchestrator
 from app.ai.providers.base import AIRequest, AIMessage
 from app.features.student_assistant.schemas import StudentAskRequest
+from app.features.admin.telemetry import estimate_tokens, record_telemetry_event
 
 logger = logging.getLogger(__name__)
 
@@ -98,9 +100,9 @@ class StudentAssistantService:
                 StudentUnderstandingState.institution_id == institution_id,
                 StudentUnderstandingState.topic_id == req.topic_id
             )
-        )
+        ).order_by(StudentUnderstandingState.updated_at.desc())
         res_state = await self.session.execute(stmt_state)
-        state_record = res_state.scalar_one_or_none()
+        state_record = res_state.scalars().first()
 
         current_level = state_record.current_level if state_record else "technical"
 
@@ -132,7 +134,7 @@ class StudentAssistantService:
         sources = [{"chunk_id": c["chunk_id"], "source_resource_id": c["source_resource_id"]} for c in chunks] if grounded else []
 
         # 5. Generate AI Adaptive Content
-        content, suggested_actions, provider_used = await self._generate_adaptive_response(
+        content, suggested_actions, provider_used, prompt_tokens, completion_tokens, latency_ms = await self._generate_adaptive_response(
             level=new_level,
             rtype=response_type,
             grounded_context=grounded_context,
@@ -140,6 +142,7 @@ class StudentAssistantService:
             msg=req.message,
             institution_id=institution_id
         )
+        total_tokens = prompt_tokens + completion_tokens
 
         # 6. Save message
         msg = Message(
@@ -148,10 +151,27 @@ class StudentAssistantService:
             sender="assistant",
             content=content,
             response_mode=ResponseMode.INSTITUTION_GROUNDED if grounded else ResponseMode.GENERAL,
-            provider_used=provider_used
+            provider_used=provider_used,
+            tokens_used=total_tokens,
+            latency_ms=latency_ms,
         )
         self.session.add(msg)
         await self.session.commit()
+
+        await record_telemetry_event(
+            institution_id=institution_id,
+            category="ai_assistant",
+            action=f"student_{response_type}",
+            session=self.session,
+            user_id=user_id,
+            user_role="student",
+            provider_used=provider_used,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            tokens_used=total_tokens,
+            latency_ms=latency_ms,
+            metadata={"topic_id": req.topic_id, "level": new_level},
+        )
 
         return {
             "conversation_id": conv.id,
@@ -171,7 +191,7 @@ class StudentAssistantService:
         topic_id: str,
         msg: str,
         institution_id: str
-    ) -> tuple[str, List[str], str]:
+    ) -> tuple[str, List[str], str, int, int, int]:
         """Generate dynamic adaptive learning content using LLM provider via AIOrchestrator."""
         topic_title = topic_id.replace("topic-", "").replace("-", " ").title()
 
@@ -203,16 +223,31 @@ class StudentAssistantService:
             max_tokens=500
         )
 
+        started_at = time.time()
         generated_text = ""
         provider_used = "nvidia_nim"
+        prompt_tokens = 0
+        completion_tokens = 0
+        latency_ms = None
         try:
             async for chunk in self.orchestrator.generate_stream(ai_req):
                 if chunk.text:
                     generated_text += chunk.text
                 if chunk.provider_name:
                     provider_used = chunk.provider_name
+                if chunk.prompt_tokens:
+                    prompt_tokens = max(prompt_tokens, chunk.prompt_tokens)
+                if chunk.completion_tokens:
+                    completion_tokens = max(completion_tokens, chunk.completion_tokens)
+                if chunk.latency_ms:
+                    latency_ms = chunk.latency_ms
         except Exception as e:
             logger.warning(f"AI Student generation fallback: {e}")
+
+        if latency_ms is None:
+            latency_ms = max(1, int((time.time() - started_at) * 1000))
+        if prompt_tokens == 0:
+            prompt_tokens = estimate_tokens(prompt) + estimate_tokens(msg)
 
         # Determine suggested next actions dynamically based on level
         if rtype == "practice_question":
@@ -232,7 +267,9 @@ class StudentAssistantService:
             # Formatting header depending on level/type
             level_label = rtype.replace("_", " ").capitalize() if rtype in ["practice_question", "example"] else f"{level.capitalize()} Explanation"
             formatted_content = f"**{level_label}**:\n{generated_text.strip()}"
-            return (formatted_content, actions, provider_used)
+            if completion_tokens == 0:
+                completion_tokens = estimate_tokens(formatted_content)
+            return (formatted_content, actions, provider_used, prompt_tokens, completion_tokens, latency_ms)
 
         # Dynamic fallback when AI Orchestrator is unconfigured/offline
         if rtype == "practice_question":
@@ -272,5 +309,7 @@ class StudentAssistantService:
                 f"Think of {msg} in {topic_title} like an everyday system where each component works together to achieve the final outcome."
             )
 
-        return (content, actions, provider_used)
+        if completion_tokens == 0:
+            completion_tokens = estimate_tokens(content)
+        return (content, actions, provider_used, prompt_tokens, completion_tokens, latency_ms)
 

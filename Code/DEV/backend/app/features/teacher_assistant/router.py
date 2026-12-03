@@ -19,7 +19,7 @@ async def ask_teacher_assistant(
     req: TeacherAskRequest,
     db: AsyncSession = Depends(get_db),
     tenant_id: str = Depends(require_tenant_context),
-    token_payload: dict = Depends(require_role(["teacher", "super_admin", "college_admin"]))
+    token_payload: dict = Depends(require_role(["teacher", "room", "super_admin", "college_admin"]))
 ):
     user_id = token_payload["sub"]
     service = TeacherAssistantService(session=db)

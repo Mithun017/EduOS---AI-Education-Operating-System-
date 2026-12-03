@@ -31,6 +31,7 @@ class UserRole(str, PyEnum):
     COLLEGE_ADMIN = "college_admin"
     HOD = "hod"
     TEACHER = "teacher"
+    ROOM = "room"
     STUDENT = "student"
 
 class ResponseMode(str, PyEnum):
@@ -158,7 +159,12 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    room_number: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
     role: Mapped[UserRole] = mapped_column(Enum(UserRole), nullable=False, default=UserRole.STUDENT)
+    tag: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     institution: Mapped["Institution"] = relationship("Institution", back_populates="users")
@@ -228,4 +234,38 @@ class CanvasObject(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     session: Mapped["CanvasSession"] = relationship("CanvasSession", back_populates="objects")
+
+
+class TelemetryEvent(Base):
+    __tablename__ = "telemetry_events"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    institution_id: Mapped[str] = mapped_column(String, ForeignKey("institutions.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[Optional[str]] = mapped_column(String, nullable=True, index=True)
+    user_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    user_role: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    category: Mapped[str] = mapped_column(String(64), nullable=False, index=True)  # ai_canvas | canvas_activity | classroom | auth | admin
+    action: Mapped[str] = mapped_column(String(120), nullable=False)
+    provider_used: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tokens_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    metadata_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+class LiveClassroom(Base):
+    __tablename__ = "live_classrooms"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    institution_id: Mapped[str] = mapped_column(String, ForeignKey("institutions.id", ondelete="CASCADE"), nullable=False, index=True)
+    room_code: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    secret_token: Mapped[str] = mapped_column(String(128), nullable=False)
+    teacher_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    teacher_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone.utc), nullable=True)
 

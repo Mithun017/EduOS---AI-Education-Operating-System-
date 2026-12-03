@@ -5,6 +5,7 @@ from typing import Protocol, AsyncIterator, Optional, List, Dict, Any
 class AIMessage:
     role: str # system | user | assistant
     content: str
+    image_base64: Optional[str] = None
 
 @dataclass
 class AIRequest:
@@ -14,6 +15,8 @@ class AIRequest:
     max_tokens: int = 1000
     institution_id: Optional[str] = None
     response_format: Optional[str] = None # text | json_object
+    image_base64: Optional[str] = None
+    disable_thinking: bool = False
 
 @dataclass
 class AIChunk:

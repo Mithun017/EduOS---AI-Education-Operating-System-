@@ -1,17 +1,17 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { getStroke } from 'perfect-freehand';
 import * as math from 'mathjs';
-import { X, GripHorizontal, Minus, Plus, Edit3 } from 'lucide-react';
+import { X, GripHorizontal, Minus, Plus, Edit3, Crop } from 'lucide-react';
 import mammoth from 'mammoth';
 import { useEduOSStore } from '../../store/store';
-import { ShapeToolbar } from './ShapeToolbar';
+import { ShapeToolbar, type AnalysisToolKind } from './ShapeToolbar';
 import { FormulaConfirmDialog } from './FormulaConfirmDialog';
 import { SaveCanvasModal } from './SaveCanvasModal';
 import { SecondBrainGraphModal } from './SecondBrainGraphModal';
 import { DocumentCanvasModal } from './DocumentCanvasModal';
 import type { DocumentAnnotationData } from './DocumentCanvasModal';
-import { fetchCanvasSession, saveCanvasObjects, recognizeFormula, searchWebForSelection, visualizeConceptForSelection } from '../../lib/api';
-import type { CanvasObject } from '../../lib/api';
+import { fetchCanvasSession, saveCanvasObjects, recognizeFormula, searchWebForSelection, visualizeConceptForSelection, sendCanvasHeartbeat } from '../../lib/api';
+import type { CanvasObject, RecognizeFormulaResult } from '../../lib/api';
 import { ChartCard } from '../teacher-assistant/ResponseRenderers';
 
 interface Point {
@@ -36,6 +36,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     viewMode,
     // Real-Time Classroom Room State
     roomId,
+    roomCode,
     roomSecret,
     roomRole,
     studentDisplayName,
@@ -47,7 +48,10 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     setIsLiveConnected,
     setLastSeq,
     addRoomChatMessage,
-    setRoomWsSend
+    setRoomChatMessages,
+    setRoomWsSend,
+    setRoomSession,
+    setCaptureCanvasSnapshot
   } = useEduOSStore();
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -60,6 +64,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   // Live in-progress stroke preview streamed from teacher to students
   const [remoteLiveStroke, setRemoteLiveStroke] = useState<{ points: Point[]; color: string; width: number } | null>(null);
   const lastLiveStreamTimeRef = useRef<number>(0);
+  const strokesSinceHeartbeatRef = useRef<number>(0);
 
   // Canvas session and objects
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -90,15 +95,20 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     });
   };
 
-  // Selection/Lasso state
+  // Selection/Lasso & Crop Analysis state
   const [lassoStart, setLassoStart] = useState<Point | null>(null);
   const [lassoEnd, setLassoEnd] = useState<Point | null>(null);
   const [selectedObjectIds, setSelectedObjectIds] = useState<Set<string>>(new Set());
+  const [pendingCropTool, setPendingCropTool] = useState<AnalysisToolKind | null>(null);
+  const [cropStart, setCropStart] = useState<Point | null>(null);
+  const [cropEnd, setCropEnd] = useState<Point | null>(null);
 
   // Dialog state
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
   const [recognizedFormulaText, setRecognizedFormulaText] = useState('');
+  const [ocrMetadata, setOcrMetadata] = useState<RecognizeFormulaResult | null>(null);
   const [isRecognizing, setIsRecognizing] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isGraphicalViewOpen, setIsGraphicalViewOpen] = useState(false);
   const [activeDocumentModal, setActiveDocumentModal] = useState<DocumentAnnotationData | null>(null);
 
@@ -125,28 +135,49 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
     if (!user) return;
 
+    let cancelled = false;
+
     const initSession = async () => {
-      try {
-        const session = await fetchCanvasSession(
-          user.token,
-          activeTopicId,
-          conversationId
-        );
-        setSessionId(session.id);
-        if (session.objects && session.objects.length > 0) {
-          setObjects(session.objects);
-          setHistory([session.objects]);
-          setHistoryIndex(0);
-          localStorage.setItem(`eduos-canvas-${activeTopicId}`, JSON.stringify(session.objects));
+      const maxAttempts = 4;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (cancelled) return;
+        try {
+          const session = await fetchCanvasSession(
+            user.token,
+            activeTopicId,
+            conversationId
+          );
+          if (cancelled) return;
+          setSessionId(session.id);
+          if (session.objects && session.objects.length > 0) {
+            setObjects(session.objects);
+            setHistory([session.objects]);
+            setHistoryIndex(0);
+            localStorage.setItem(`eduos-canvas-${activeTopicId}`, JSON.stringify(session.objects));
+          }
+          return;
+        } catch (err: any) {
+          const status = err?.status;
+          const isTransientStartup = !status || status === 502 || status === 503 || status === 504;
+          if (isTransientStartup && attempt < maxAttempts && !cancelled) {
+            await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+            continue;
+          }
+          if (!cancelled) {
+            console.warn("Backend canvas session unavailable, using local session:", err);
+            setSessionId(`session-${activeTopicId}`);
+          }
+          return;
         }
-      } catch (err) {
-        console.error("Failed to fetch backend canvas session:", err);
-        setSessionId(`session-${activeTopicId}`);
       }
     };
 
     initSession();
-  }, [user, selectedTopic, conversationId]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.token, selectedTopic?.id, conversationId]);
 
   const objectsRef = useRef<CanvasObject[]>([]);
   const lastSeqRef = useRef<number>(0);
@@ -164,18 +195,34 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     lastSeqRef.current = lastSeq;
   }, [lastSeq]);
 
+  useEffect(() => {
+    if (!pendingCropTool) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPendingCropTool(null);
+        setCropStart(null);
+        setCropEnd(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingCropTool]);
+
   // Real-Time Classroom WebSocket Collaboration Lifecycle
   useEffect(() => {
-    if (!roomId) {
+    if (!roomId || (roomRole === 'student' && (!user || user.role !== 'student' || !user.token))) {
       if (wsRef.current) {
-        wsRef.current.close();
+        wsRef.current.close(1000, 'Room cleared');
         wsRef.current = null;
       }
       setIsLiveConnected(false);
       return;
     }
 
+    let isDisposed = false;
+
     const connectWebSocket = () => {
+      if (isDisposed) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       let wsHost = window.location.host;
       if (window.location.port === '5173' || window.location.port === '3000') {
@@ -218,7 +265,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           ws.send(JSON.stringify({
             type: 'auth',
             token: user?.token || '',
-            display_name: user?.fullName || 'Educator'
+            secret: roomSecret || undefined,
+            room_code: roomCode || undefined,
+            display_name: user?.roomNumber || user?.fullName || 'Educator',
+            teacher_email: user?.activeTeacherEmail,
+            teacher_name: user?.activeTeacherName,
           }));
           if (objectsRef.current.length > 0) {
             ws.send(JSON.stringify({
@@ -230,7 +281,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           ws.send(JSON.stringify({
             type: 'join',
             secret: roomSecret,
-            display_name: studentDisplayName || 'Student'
+            token: user?.token || '',
+            display_name: user?.fullName || studentDisplayName || 'Student'
           }));
         }
       };
@@ -243,6 +295,19 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           if (msgType === 'auth_success' || msgType === 'join_success') {
             setIsLiveConnected(true);
             setIsTeacherConnected(true);
+            if (msgType === 'auth_success' && (data.secret_token || data.room_code)) {
+              setRoomSession({
+                roomId,
+                roomCode: data.room_code || roomCode,
+                roomSecret: data.secret_token || roomSecret,
+                roomRole: 'teacher',
+              });
+            }
+            if (Array.isArray(data.chat_history)) {
+              setRoomChatMessages(
+                data.chat_history.filter((m: any) => m && (m.text || m.file_attachment))
+              );
+            }
           } else if (msgType === 'canvas_sync') {
             if (Array.isArray(data.canvas_objects)) {
               setObjects(data.canvas_objects);
@@ -297,23 +362,36 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           } else if (msgType === 'teacher_disconnected') {
             setIsTeacherConnected(false);
           } else if (msgType === 'chat_message') {
-            addRoomChatMessage({
-              id: data.id || `msg-${Date.now()}`,
-              sender_role: data.sender_role,
-              sender_name: data.sender_name,
-              text: data.text,
-              timestamp: data.timestamp
-            });
+            const msgText = typeof data.text === 'string' ? data.text : '';
+            if (msgText.trim() || data.file_attachment) {
+              addRoomChatMessage({
+                id: data.id || `msg-${Date.now()}`,
+                sender_role: data.sender_role,
+                sender_name: data.sender_name,
+                text: msgText,
+                message_kind: data.message_kind || 'message',
+                timestamp: data.timestamp,
+                file_attachment: data.file_attachment
+              });
+            }
           }
         } catch (e) {
           console.error("Error parsing WebSocket frame", e);
         }
       };
 
-      ws.onclose = () => {
-        console.warn("Classroom WebSocket closed.");
+      ws.onclose = (event) => {
+        console.warn(`Classroom WebSocket closed (code=${event.code}).`);
         setIsLiveConnected(false);
         setRoomWsSend(null);
+
+        if (isDisposed) return;
+
+        // Server closed/ended session (4000) or rejected secret (4003): clear room instead of resurrecting it
+        if (event.code === 4000 || event.code === 4003) {
+          setRoomSession({ roomId: null });
+          return;
+        }
 
         // Auto-reconnect with exponential backoff (max 5 attempts)
         if (reconnectAttemptsRef.current < 5) {
@@ -332,15 +410,59 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     connectWebSocket();
 
     return () => {
+      isDisposed = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (wsRef.current) {
-        wsRef.current.close();
+        wsRef.current.close(1000, 'Effect cleanup');
         wsRef.current = null;
       }
       setIsLiveConnected(false);
       setRoomWsSend(null);
     };
   }, [roomId, roomSecret, roomRole, studentDisplayName, user]);
+
+  // Canvas time-spent telemetry heartbeat (tracks active duration & drawing strokes every 30s)
+  useEffect(() => {
+    let lastTick = Date.now();
+    const activeTopicId = selectedTopic?.id || 'dynamic-ai-scope';
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'hidden') {
+        lastTick = Date.now();
+        return;
+      }
+      const elapsedSec = Math.max(1, Math.round((Date.now() - lastTick) / 1000));
+      lastTick = Date.now();
+      const strokesCount = strokesSinceHeartbeatRef.current;
+      strokesSinceHeartbeatRef.current = 0;
+      void sendCanvasHeartbeat(user?.token || '', {
+        topic_id: activeTopicId,
+        duration_seconds: Math.min(elapsedSec, 120),
+        object_count: objectsRef.current?.length || 0,
+        strokes_added: strokesCount,
+        role: user?.role || roomRole || viewMode,
+        room_number: user?.roomNumber || (user?.role === 'room' ? user.fullName : roomCode || undefined),
+        teacher_email: user?.activeTeacherEmail || (user?.role === 'teacher' ? user.email : undefined),
+      });
+    }, 30000);
+
+    return () => {
+      clearInterval(interval);
+      const elapsedSec = Math.round((Date.now() - lastTick) / 1000);
+      if (elapsedSec >= 3) {
+        const strokesCount = strokesSinceHeartbeatRef.current;
+        strokesSinceHeartbeatRef.current = 0;
+        void sendCanvasHeartbeat(user?.token || '', {
+          topic_id: activeTopicId,
+          duration_seconds: Math.min(elapsedSec, 120),
+          object_count: objectsRef.current?.length || 0,
+          strokes_added: strokesCount,
+          role: user?.role || roomRole || viewMode,
+          room_number: user?.roomNumber || (user?.role === 'room' ? user.fullName : roomCode || undefined),
+          teacher_email: user?.activeTeacherEmail || (user?.role === 'teacher' ? user.email : undefined),
+        });
+      }
+    };
+  }, [selectedTopic?.id, user?.token, user?.role, user?.roomNumber, user?.activeTeacherEmail, user?.email, roomRole, viewMode, roomCode]);
 
   // 2. Auto-save objects to backend & LocalStorage on changes
   const triggerAutoSave = (updatedObjects: CanvasObject[]) => {
@@ -364,6 +486,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   // Push new state to undo/redo history
   const pushToHistory = (newObjects: CanvasObject[]) => {
+    if (newObjects.length > objectsRef.current.length) {
+      strokesSinceHeartbeatRef.current += newObjects.length - objectsRef.current.length;
+    }
     objectsRef.current = newObjects;
     const updatedHistory = history.slice(0, historyIndex + 1);
     setHistory([...updatedHistory, newObjects]);
@@ -546,6 +671,12 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
     const coord = getCoordinatesFromEvent(e);
 
+    if (pendingCropTool) {
+      setCropStart(coord);
+      setCropEnd(coord);
+      return;
+    }
+
     if (activeTool === 'lasso') {
       setLassoStart(coord);
       setLassoEnd(coord);
@@ -580,6 +711,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     }
 
     const coord = getCoordinatesFromEvent(e);
+
+    if (pendingCropTool && cropStart) {
+      setCropEnd(coord);
+      return;
+    }
 
     if (activeTool === 'lasso' && lassoStart) {
       setLassoEnd(coord);
@@ -650,6 +786,24 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     if (draggingCardId) {
       setDraggingCardId(null);
       pushToHistory(objects);
+    }
+
+    if (pendingCropTool && cropStart) {
+      const endPt = cropEnd || getCoordinatesFromEvent(e);
+      const minX = Math.min(cropStart.x, endPt.x);
+      const maxX = Math.max(cropStart.x, endPt.x);
+      const minY = Math.min(cropStart.y, endPt.y);
+      const maxY = Math.max(cropStart.y, endPt.y);
+      const toolToRun = pendingCropTool;
+
+      setCropStart(null);
+      setCropEnd(null);
+      setPendingCropTool(null);
+
+      if (maxX - minX >= 10 && maxY - minY >= 10) {
+        void executeCroppedAnalysis(toolToRun, { minX, minY, maxX, maxY });
+      }
+      return;
     }
 
     if (activeTool === 'lasso') {
@@ -741,55 +895,269 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     }
   };
 
-  const getCanvasImageBase64 = async (): Promise<string | undefined> => {
-    if (!canvasRef.current) return undefined;
-    try {
-      const svgElement = canvasRef.current;
-      const svgString = new XMLSerializer().serializeToString(svgElement);
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      const rect = svgElement.getBoundingClientRect();
-      canvas.width = rect.width || 800;
-      canvas.height = rect.height || 600;
-
-      const img = new Image();
-      const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(svgBlob);
-
-      return new Promise((resolve) => {
-        img.onload = () => {
-          if (ctx) {
-            ctx.fillStyle = '#061a1e';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.drawImage(img, 0, 0);
+  const getObjectsInBounds = (bounds: { minX: number; minY: number; maxX: number; maxY: number }): CanvasObject[] => {
+    const { minX, minY, maxX, maxY } = bounds;
+    return objects.filter((obj) => {
+      try {
+        const g = JSON.parse(obj.geometry_json);
+        if (obj.type === 'stroke' && Array.isArray(g)) {
+          return g.some((p: Point) => p && p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY);
+        }
+        if (obj.type === 'shape') {
+          if (obj.recognized_as === 'circle' && g.cx !== undefined && g.r !== undefined) {
+            return g.cx + g.r >= minX && g.cx - g.r <= maxX && g.cy + g.r >= minY && g.cy - g.r <= maxY;
           }
-          URL.revokeObjectURL(url);
-          const dataUrl = canvas.toDataURL('image/png');
-          resolve(dataUrl.split(',')[1]);
-        };
-        img.onerror = () => {
-          URL.revokeObjectURL(url);
-          resolve(undefined);
-        };
-        img.src = url;
+          if (obj.recognized_as === 'rectangle' && g.x !== undefined) {
+            return g.x + (g.w || 0) >= minX && g.x <= maxX && g.y + (g.h || 0) >= minY && g.y <= maxY;
+          }
+          if ((obj.recognized_as === 'line' || obj.recognized_as === 'arrow') && g.x1 !== undefined) {
+            const sx1 = Math.min(g.x1, g.x2);
+            const sx2 = Math.max(g.x1, g.x2);
+            const sy1 = Math.min(g.y1, g.y2);
+            const sy2 = Math.max(g.y1, g.y2);
+            return sx2 >= minX && sx1 <= maxX && sy2 >= minY && sy1 <= maxY;
+          }
+        }
+        if ((obj.type === 'text' || obj.type === 'formula') && g.x !== undefined && g.y !== undefined) {
+          const w = g.w || 280;
+          const h = g.h || 80;
+          return g.x + w >= minX && g.x <= maxX && g.y + h >= minY && g.y <= maxY;
+        }
+      } catch { }
+      return false;
+    });
+  };
+
+  const getCanvasImageBase64 = async (
+    overrideObjs?: CanvasObject[],
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number }
+  ): Promise<string | undefined> => {
+    try {
+      const activeObjs = overrideObjs
+        ? overrideObjs
+        : objects.filter(o => o.type === 'stroke' || o.type === 'shape' || o.type === 'text' || o.type === 'formula');
+
+      if (!cropBounds && activeObjs.length === 0 && objects.length === 0) return undefined;
+
+      const targetObjs = activeObjs.length > 0 ? activeObjs : (cropBounds ? [] : objects);
+
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      let hasValidPoints = false;
+
+      if (cropBounds) {
+        minX = cropBounds.minX;
+        minY = cropBounds.minY;
+        maxX = cropBounds.maxX;
+        maxY = cropBounds.maxY;
+        hasValidPoints = true;
+      } else {
+        targetObjs.forEach(obj => {
+        if (obj.type === 'stroke') {
+          try {
+            const pts: Point[] = JSON.parse(obj.geometry_json);
+            if (Array.isArray(pts) && pts.length > 0) {
+              pts.forEach(p => {
+                if (p.x !== undefined && p.y !== undefined) {
+                  minX = Math.min(minX, p.x);
+                  maxX = Math.max(maxX, p.x);
+                  minY = Math.min(minY, p.y);
+                  maxY = Math.max(maxY, p.y);
+                  hasValidPoints = true;
+                }
+              });
+            }
+          } catch { }
+        } else if (obj.type === 'shape') {
+          try {
+            const g = JSON.parse(obj.geometry_json);
+            if (g.x !== undefined && g.w !== undefined) {
+              minX = Math.min(minX, g.x);
+              maxX = Math.max(maxX, g.x + g.w);
+              minY = Math.min(minY, g.y);
+              maxY = Math.max(maxY, g.y + g.h);
+              hasValidPoints = true;
+            } else if (g.cx !== undefined && g.r !== undefined) {
+              minX = Math.min(minX, g.cx - g.r);
+              maxX = Math.max(maxX, g.cx + g.r);
+              minY = Math.min(minY, g.cy - g.r);
+              maxY = Math.max(maxY, g.cy + g.r);
+              hasValidPoints = true;
+            } else if (g.x1 !== undefined) {
+              minX = Math.min(minX, g.x1, g.x2);
+              maxX = Math.max(maxX, g.x1, g.x2);
+              minY = Math.min(minY, g.y1, g.y2);
+              maxY = Math.max(maxY, g.y1, g.y2);
+              hasValidPoints = true;
+            }
+          } catch { }
+        } else if (obj.type === 'text' || obj.type === 'formula') {
+          try {
+            const g = JSON.parse(obj.geometry_json);
+            if (g.x !== undefined && g.y !== undefined) {
+              const w = g.w || 280;
+              const h = g.h || 80;
+              minX = Math.min(minX, g.x);
+              maxX = Math.max(maxX, g.x + w);
+              minY = Math.min(minY, g.y);
+              maxY = Math.max(maxY, g.y + h);
+              hasValidPoints = true;
+            }
+          } catch { }
+        }
       });
+      }
+
+      const padding = cropBounds ? 16 : 48;
+      const contentW = hasValidPoints ? Math.max(240, (maxX - minX) + padding * 2) : 800;
+      const contentH = hasValidPoints ? Math.max(180, (maxY - minY) + padding * 2) : 600;
+      const offsetX = hasValidPoints ? minX - padding : 0;
+      const offsetY = hasValidPoints ? minY - padding : 0;
+
+      // Proportionally fit into 1280x1280 without clipping wide/tall drawings
+      const maxDim = 1280;
+      const scale = Math.min(1.5, maxDim / Math.max(contentW, contentH));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(320, Math.round(contentW * scale));
+      canvas.height = Math.max(220, Math.round(contentH * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return undefined;
+
+      // Clean high-contrast white background for sharp VLM handwriting OCR
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.scale(scale, scale);
+
+      targetObjs.forEach(obj => {
+        const style = obj.style_json ? (() => { try { return JSON.parse(obj.style_json); } catch { return {}; } })() : {};
+        const strokeSize = Math.max(4, Math.min(style.width || 5, 16));
+
+        if (obj.type === 'stroke') {
+          try {
+            const pts: Point[] = JSON.parse(obj.geometry_json);
+            if (Array.isArray(pts) && pts.length > 0) {
+              const outline = getStroke(pts.map(p => [p.x - offsetX, p.y - offsetY]), {
+                size: strokeSize + 2,
+                thinning: 0.35,
+                smoothing: 0.5,
+                streamline: 0.5
+              });
+              if (outline.length > 0) {
+                ctx.fillStyle = '#0F172A';
+                ctx.beginPath();
+                outline.forEach(([ox, oy], idx) => {
+                  if (idx === 0) ctx.moveTo(ox, oy);
+                  else ctx.lineTo(ox, oy);
+                });
+                ctx.closePath();
+                ctx.fill();
+              } else {
+                ctx.beginPath();
+                ctx.strokeStyle = '#0F172A';
+                ctx.lineWidth = strokeSize;
+                ctx.lineCap = 'round';
+                ctx.lineJoin = 'round';
+                pts.forEach((p, idx) => {
+                  const drawX = p.x - offsetX;
+                  const drawY = p.y - offsetY;
+                  if (idx === 0) ctx.moveTo(drawX, drawY);
+                  else ctx.lineTo(drawX, drawY);
+                });
+                ctx.stroke();
+              }
+            }
+          } catch { }
+        } else if (obj.type === 'shape') {
+          try {
+            const g = JSON.parse(obj.geometry_json);
+            ctx.strokeStyle = '#0F172A';
+            ctx.lineWidth = Math.max(4, strokeSize);
+            ctx.lineCap = 'round';
+            if (obj.recognized_as === 'rectangle') {
+              ctx.strokeRect(g.x - offsetX, g.y - offsetY, g.w, g.h);
+            } else if (obj.recognized_as === 'circle') {
+              ctx.beginPath();
+              ctx.arc(g.cx - offsetX, g.cy - offsetY, g.r, 0, 2 * Math.PI);
+              ctx.stroke();
+            } else if (obj.recognized_as === 'line' || obj.recognized_as === 'arrow') {
+              const x1 = g.x1 - offsetX;
+              const y1 = g.y1 - offsetY;
+              const x2 = g.x2 - offsetX;
+              const y2 = g.y2 - offsetY;
+              ctx.beginPath();
+              ctx.moveTo(x1, y1);
+              ctx.lineTo(x2, y2);
+              ctx.stroke();
+              if (obj.recognized_as === 'arrow') {
+                const angle = Math.atan2(y2 - y1, x2 - x1);
+                const headLen = 14;
+                ctx.beginPath();
+                ctx.moveTo(x2, y2);
+                ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+                ctx.moveTo(x2, y2);
+                ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+                ctx.stroke();
+              }
+            }
+          } catch { }
+        } else if (obj.type === 'text' || obj.type === 'formula') {
+          try {
+            const g = JSON.parse(obj.geometry_json);
+            const label = g.text || g.title || g.latex || '';
+            if (label && g.x !== undefined && g.y !== undefined) {
+              ctx.fillStyle = '#0F172A';
+              ctx.font = 'bold 20px sans-serif';
+              ctx.fillText(String(label).slice(0, 80), g.x - offsetX, g.y - offsetY + 24);
+            }
+          } catch { }
+        }
+      });
+
+      ctx.restore();
+      const dataUrl = canvas.toDataURL('image/png');
+      return dataUrl.split(',')[1];
     } catch (e) {
-      console.warn("Could not capture canvas SVG base64 image:", e);
+      console.warn("Could not capture direct vector canvas base64 image:", e);
       return undefined;
     }
   };
 
-  // 4. Formula Recognition Handshake
-  const handleRecognizeFormula = async () => {
-    const strokeObjects = selectedObjectIds.size > 0
-      ? objects.filter(obj => selectedObjectIds.has(obj.id))
-      : objects.filter(obj => obj.type === 'stroke' || obj.type === 'shape');
+  useEffect(() => {
+    setCaptureCanvasSnapshot(async () => {
+      const current = objectsRef.current || [];
+      const imageBase64 = current.length > 0 ? await getCanvasImageBase64() : undefined;
+      return {
+        imageBase64,
+        objectsJson: JSON.stringify(current),
+        objectCount: current.length,
+      };
+    });
+    return () => {
+      setCaptureCanvasSnapshot(null);
+    };
+  }, [objects, selectedObjectIds, setCaptureCanvasSnapshot]);
 
-    if (strokeObjects.length === 0 && objects.length === 0) return;
+  // 4. Formula & Handwriting Recognition Handshake (supports full page or cropped area)
+  const handleRecognizeFormula = async (
+    overrideObjs?: CanvasObject[],
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number }
+  ) => {
+    const currentObjs = objectsRef.current || objects;
+    const strokeObjects = overrideObjs
+      ? overrideObjs
+      : currentObjs.filter(obj => obj.type === 'stroke' || obj.type === 'shape' || obj.type === 'text');
+
+    if (!cropBounds && strokeObjects.length === 0 && currentObjs.length === 0) {
+      setAnalysisError("Write or draw on the whiteboard first before running Plot Math.");
+      setTimeout(() => setAnalysisError(null), 4000);
+      return;
+    }
+    setAnalysisError(null);
     setIsRecognizing(true);
 
     if (mockMode) {
       setTimeout(() => {
+        setOcrMetadata({ formula_text: "y = x", content_type: "math_equation", plottable_expression: "x" });
         setRecognizedFormulaText("y = x");
         setIsRecognizing(false);
         setIsConfirmOpen(true);
@@ -798,64 +1166,45 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     }
 
     try {
-      const base64Img = await getCanvasImageBase64();
+      const base64Img = await getCanvasImageBase64(overrideObjs, cropBounds);
+      const payloadObjs = strokeObjects.length > 0 ? strokeObjects : (cropBounds ? [] : currentObjs);
       const result = await recognizeFormula(
         user?.token || "",
-        sessionId || "",
-        JSON.stringify(strokeObjects.length > 0 ? strokeObjects : objects),
-        base64Img
+        sessionId || "local-board",
+        JSON.stringify(payloadObjs),
+        base64Img,
+        "auto"
       );
-      setRecognizedFormulaText(result.formula_text);
+      setOcrMetadata(result);
+      setRecognizedFormulaText(result.formula_text || result.transcription || "");
       setIsConfirmOpen(true);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Formula recognition failed:", err);
-      setRecognizedFormulaText("y = x");
-      setIsConfirmOpen(true);
+      setAnalysisError(err?.message || "Plot Math / OCR failed. Please check the backend connection.");
+      setTimeout(() => setAnalysisError(null), 5000);
     } finally {
       setIsRecognizing(false);
     }
   };
 
-  // 5. OCR & Web Search Handshake (Reads handwritten notes/human language and searches Tavily)
-  const handleWebSearch = async () => {
+  const runWebSearchWithText = async (queryTopic: string, base64Img?: string, strokesJson?: string) => {
+    setAnalysisError(null);
     setIsRecognizing(true);
     try {
-      const strokeObjects = selectedObjectIds.size > 0
-        ? objects.filter(obj => selectedObjectIds.has(obj.id))
-        : objects.filter(obj => obj.type === 'stroke' || obj.type === 'shape');
+      const data = await searchWebForSelection(user?.token || '', queryTopic, base64Img, strokesJson);
 
-      let queryTopic = selectedTopic?.name || "Linear Equations and Coordinate Graphs";
-
-      if (strokeObjects.length > 0 || objects.length > 0) {
-        try {
-          const base64Img = await getCanvasImageBase64();
-          const ocrResult = await recognizeFormula(
-            user?.token || "",
-            sessionId || "",
-            JSON.stringify(strokeObjects.length > 0 ? strokeObjects : objects),
-            base64Img
-          );
-          if (ocrResult && ocrResult.formula_text && ocrResult.formula_text.trim()) {
-            queryTopic = ocrResult.formula_text.trim();
-          }
-        } catch (ocrErr) {
-          console.warn("OCR recognition fallback for handwriting strokes.", ocrErr);
-        }
-      }
-
-      const data = await searchWebForSelection(user?.token || '', queryTopic);
-
+      const currentObjs = objectsRef.current || objects;
       const newCardObj: CanvasObject = {
         id: `obj-${crypto.randomUUID()}`,
         type: 'formula',
         geometry_json: JSON.stringify({
           card_type: 'web_search',
-          title: data.title || `OCR Web Search: ${queryTopic}`,
-          query: queryTopic,
+          title: data.title || `OCR Web Search: ${data.recognized_text || queryTopic}`,
+          query: data.recognized_text || queryTopic,
           summary: data.summary || `Real-time web search results and grounded AI analysis for '${queryTopic}'.`,
           key_points: data.key_points || [
-            `Recognized Handwriting / Graph Query: "${queryTopic}"`,
-            `Grounded AI Synthesis: Analyzed top web sources for ${queryTopic}.`,
+            `Recognized Handwriting / Graph Query: "${data.recognized_text || queryTopic}"`,
+            `Grounded AI Synthesis: Analyzed top web sources for ${data.recognized_text || queryTopic}.`,
             `Key Takeaways: Structured research notes & live references.`
           ],
           sources: data.sources || [
@@ -866,52 +1215,51 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           w: 560,
           h: 400
         }),
-        order_index: objects.length
+        order_index: currentObjs.length
       };
 
-      pushToHistory([...objects, newCardObj]);
+      pushToHistory([...currentObjs, newCardObj]);
       setSelectedObjectIds(new Set());
-    } catch (err) {
+    } catch (err: any) {
       console.error("OCR Web search failed:", err);
+      setAnalysisError(err?.message || "OCR & Web Search failed. Please check your connection.");
+      setTimeout(() => setAnalysisError(null), 5000);
     } finally {
       setIsRecognizing(false);
     }
   };
 
-  // 6. Visualize AI Handshake (Reads handwritten notes/human language and generates visual breakdown)
-  const handleVisualize = async () => {
+  // 5. OCR & Web Search Handshake (supports full page or cropped area)
+  const handleWebSearch = async (
+    overrideObjs?: CanvasObject[],
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number }
+  ) => {
+    const currentObjs = objectsRef.current || objects;
+    const strokeObjects = overrideObjs
+      ? overrideObjs
+      : currentObjs.filter(obj => obj.type === 'stroke' || obj.type === 'shape' || obj.type === 'text');
+
+    const fallbackTopic = selectedTopic?.name || "Whiteboard Topic";
+    const base64Img = (cropBounds || strokeObjects.length > 0 || currentObjs.length > 0)
+      ? await getCanvasImageBase64(overrideObjs, cropBounds)
+      : undefined;
+    const strokesJson = strokeObjects.length > 0 ? JSON.stringify(strokeObjects) : undefined;
+    await runWebSearchWithText(fallbackTopic, base64Img, strokesJson);
+  };
+
+  const runVisualizeWithText = async (queryTopic: string, base64Img?: string, strokesJson?: string) => {
+    setAnalysisError(null);
     setIsRecognizing(true);
     try {
-      const strokeObjects = selectedObjectIds.size > 0
-        ? objects.filter(obj => selectedObjectIds.has(obj.id))
-        : objects.filter(obj => obj.type === 'stroke' || obj.type === 'shape');
+      const data = await visualizeConceptForSelection(user?.token || '', queryTopic, base64Img, strokesJson);
 
-      let queryTopic = selectedTopic?.name || "Linear Equation y = x Graphing";
-
-      if (strokeObjects.length > 0 || objects.length > 0) {
-        try {
-          const base64Img = await getCanvasImageBase64();
-          const ocrResult = await recognizeFormula(
-            user?.token || "",
-            sessionId || "",
-            JSON.stringify(strokeObjects.length > 0 ? strokeObjects : objects),
-            base64Img
-          );
-          if (ocrResult && ocrResult.formula_text && ocrResult.formula_text.trim()) {
-            queryTopic = ocrResult.formula_text.trim();
-          }
-        } catch (ocrErr) {
-          console.warn("OCR visualization fallback for handwriting strokes.", ocrErr);
-        }
-      }
-
-      const data = await visualizeConceptForSelection(user?.token || '', queryTopic);
-
+      const currentObjs = objectsRef.current || objects;
       const newCardObj: CanvasObject = {
         id: `obj-${crypto.randomUUID()}`,
         type: 'formula',
         geometry_json: JSON.stringify({
           card_type: 'visualizer',
+          recognized_text: data.recognized_text || queryTopic,
           concept_title: data.concept_title || queryTopic,
           definition: data.definition,
           real_world_analogy: data.real_world_analogy,
@@ -919,81 +1267,136 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           x: 140,
           y: 70,
           w: 540,
-          h: 380
+          h: 400
         }),
-        order_index: objects.length
+        order_index: currentObjs.length
       };
 
-      pushToHistory([...objects, newCardObj]);
+      pushToHistory([...currentObjs, newCardObj]);
       setSelectedObjectIds(new Set());
-    } catch (err) {
+    } catch (err: any) {
       console.error("Concept visualization failed:", err);
+      setAnalysisError(err?.message || "Visualize AI failed. Please check your connection.");
+      setTimeout(() => setAnalysisError(null), 5000);
     } finally {
       setIsRecognizing(false);
     }
   };
 
-  // 7. Plot Graph Flow (evaluates confirm-then-plot expressions client-side)
+  // 6. Visualize AI Handshake (supports full page or cropped area)
+  const handleVisualize = async (
+    overrideObjs?: CanvasObject[],
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number }
+  ) => {
+    const currentObjs = objectsRef.current || objects;
+    const strokeObjects = overrideObjs
+      ? overrideObjs
+      : currentObjs.filter(obj => obj.type === 'stroke' || obj.type === 'shape' || obj.type === 'text');
+
+    const fallbackTopic = selectedTopic?.name || "Whiteboard Concept";
+    const base64Img = (cropBounds || strokeObjects.length > 0 || currentObjs.length > 0)
+      ? await getCanvasImageBase64(overrideObjs, cropBounds)
+      : undefined;
+    const strokesJson = strokeObjects.length > 0 ? JSON.stringify(strokeObjects) : undefined;
+    await runVisualizeWithText(fallbackTopic, base64Img, strokesJson);
+  };
+
+  const executeCroppedAnalysis = async (
+    tool: AnalysisToolKind,
+    cropBounds: { minX: number; minY: number; maxX: number; maxY: number }
+  ) => {
+    const croppedObjs = getObjectsInBounds(cropBounds);
+    if (tool === 'plot') {
+      await handleRecognizeFormula(croppedObjs, cropBounds);
+    } else if (tool === 'visualize') {
+      await handleVisualize(croppedObjs, cropBounds);
+    } else {
+      await handleWebSearch(croppedObjs, cropBounds);
+    }
+  };
+
+  // 7. Confirm Formula / Handwriting Flow (Plots numeric f(x) curves OR creates rich OCR Note Card)
   const handleConfirmFormula = (finalFormula: string) => {
     setIsConfirmOpen(false);
+    const trimmed = finalFormula.trim();
+    if (!trimmed) return;
 
     try {
-      const parts = finalFormula.split("=");
-      let expr = parts.length > 1 ? parts[parts.length - 1].trim() : finalFormula.trim();
-
-      if (expr.toLowerCase() === 'y' && parts[0].trim().toLowerCase() === 'x') {
-        expr = 'x';
+      let candidateExpr = ocrMetadata?.plottable_expression || '';
+      if (!candidateExpr) {
+        const parts = trimmed.split("=");
+        const rhs = parts.length > 1 ? parts[parts.length - 1].trim() : trimmed;
+        const lhs = parts.length > 1 ? parts[0].trim().toLowerCase() : '';
+        if (lhs === 'y' || lhs === 'f(x)' || parts.length === 1) {
+          candidateExpr = rhs;
+        }
       }
-      if (!expr || expr.toLowerCase() === 'x') {
-        expr = 'x';
-      }
 
-      const mathExpr = expr.replace(/(\d+)([a-zA-Z])/g, '$1*$2');
+      const mathExpr = candidateExpr
+        ? candidateExpr.replace(/(\d+)([a-zA-Z])/g, '$1*$2').replace(/\^/g, '^')
+        : '';
 
-      const series: any[] = [];
+      const series: number[] = [];
       const labels: string[] = [];
 
-      for (let x = -8; x <= 8; x += 0.5) {
-        try {
-          const scope = { x };
-          const result = math.evaluate(mathExpr, scope);
-          if (typeof result === 'number' && !isNaN(result)) {
-            series.push(result);
-            labels.push(x.toString());
+      if (mathExpr) {
+        for (let x = -8; x <= 8; x += 0.5) {
+          try {
+            const result = math.evaluate(mathExpr, { x });
+            if (typeof result === 'number' && Number.isFinite(result)) {
+              series.push(Number(result.toFixed(4)));
+              labels.push(x.toString());
+            }
+          } catch {
+            // Non-numeric expression (e.g. A = B or words) — do not force-plot y = x
           }
-        } catch (e) {
-          // Skip point on error
         }
       }
 
-      if (series.length === 0) {
-        for (let x = -8; x <= 8; x += 1) {
-          series.push(x);
-          labels.push(x.toString());
-        }
+      if (series.length >= 2) {
+        const newGraphObj: CanvasObject = {
+          id: `obj-${crypto.randomUUID()}`,
+          type: 'formula',
+          geometry_json: JSON.stringify({
+            formula_text: trimmed,
+            chart_type: 'line',
+            labels,
+            series,
+            x: 150,
+            y: 80,
+            w: 520,
+            h: 360
+          }),
+          order_index: objects.length
+        };
+        pushToHistory([...objects, newGraphObj]);
+        setSelectedObjectIds(new Set());
+        return;
       }
 
-      const newGraphObj: CanvasObject = {
+      // Non-plottable equation (like A = B) or handwritten text/diagram: place clean OCR Note Card
+      const ocrNoteObj: CanvasObject = {
         id: `obj-${crypto.randomUUID()}`,
         type: 'formula',
         geometry_json: JSON.stringify({
-          formula_text: finalFormula,
-          chart_type: 'line',
-          labels,
-          series,
+          card_type: 'ocr_note',
+          title: trimmed,
+          content_type: ocrMetadata?.content_type || 'handwritten_text',
+          transcription: ocrMetadata?.transcription || trimmed,
+          latex: ocrMetadata?.latex || null,
+          summary: ocrMetadata?.summary || `Recognized whiteboard content: "${trimmed}".`,
+          concepts: ocrMetadata?.concepts || [],
           x: 150,
           y: 80,
-          w: 520,
-          h: 360
+          w: 500,
+          h: 320
         }),
         order_index: objects.length
       };
-
-      pushToHistory([...objects, newGraphObj]);
+      pushToHistory([...objects, ocrNoteObj]);
       setSelectedObjectIds(new Set());
-
     } catch (err) {
-      console.error("Error evaluating math plot:", err);
+      console.error("Error confirming OCR output:", err);
     }
   };
 
@@ -1417,6 +1820,20 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         </div>
       )}
 
+      {/* Analysis Error / Hint Notice */}
+      {analysisError && (
+        <div className="absolute top-20 left-1/2 transform -translate-x-1/2 z-50 px-4 py-2 bg-rose-500/90 text-white font-bold text-xs rounded-xl shadow-xl border border-rose-300/40 flex items-center gap-2">
+          <span>{analysisError}</span>
+          <button
+            type="button"
+            onClick={() => setAnalysisError(null)}
+            className="ml-1 px-1.5 py-0.5 rounded bg-black/25 hover:bg-black/40 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* Session Completed Notice Banner */}
       {sessionCompletedNotice && (
         <div className="absolute top-16 left-1/2 transform -translate-x-1/2 z-50 px-5 py-3 bg-emerald-600/95 text-white font-bold text-xs rounded-2xl shadow-2xl border border-emerald-300 flex items-center justify-between gap-3 animate-fade-in select-none">
@@ -1438,29 +1855,63 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         <div className="absolute top-4 left-1/2 transform -translate-x-1/2 z-50 max-w-[95%] flex justify-center pointer-events-none overflow-visible">
           <div className="pointer-events-auto overflow-visible">
             <ShapeToolbar
-            activeTool={activeTool}
-            setActiveTool={setActiveTool}
-            canvasMode={canvasMode}
-            setCanvasMode={setCanvasMode}
-            strokeColor={strokeColor}
-            setStrokeColor={setStrokeColor}
-            strokeWidth={strokeWidth}
-            setStrokeWidth={setStrokeWidth}
-            snapToGrid={snapToGrid}
-            setSnapToGrid={setSnapToGrid}
-            canUndo={historyIndex > 0}
-            canRedo={historyIndex < history.length - 1}
-            onUndo={handleUndo}
-            onRedo={handleRedo}
-            onClear={handleClear}
-            onRecognize={handleRecognizeFormula}
-            onWebSearch={handleWebSearch}
-            onVisualize={handleVisualize}
-            onSaveCanvas={handleSaveCanvas}
-            onUploadFile={handleUploadFileToCanvas}
-            hasSelection={selectedObjectIds.size > 0}
-          />
+              activeTool={activeTool}
+              setActiveTool={setActiveTool}
+              canvasMode={canvasMode}
+              setCanvasMode={setCanvasMode}
+              strokeColor={strokeColor}
+              setStrokeColor={setStrokeColor}
+              strokeWidth={strokeWidth}
+              setStrokeWidth={setStrokeWidth}
+              snapToGrid={snapToGrid}
+              setSnapToGrid={setSnapToGrid}
+              canUndo={historyIndex > 0}
+              canRedo={historyIndex < history.length - 1}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onClear={handleClear}
+              onRecognize={() => handleRecognizeFormula()}
+              onWebSearch={() => handleWebSearch()}
+              onVisualize={() => handleVisualize()}
+              onCropAnalyze={(tool) => {
+                setPendingCropTool(tool);
+                setCropStart(null);
+                setCropEnd(null);
+              }}
+              pendingCropTool={pendingCropTool}
+              onSaveCanvas={handleSaveCanvas}
+              onUploadFile={handleUploadFileToCanvas}
+              hasSelection={selectedObjectIds.size > 0}
+            />
           </div>
+        </div>
+      )}
+
+      {/* Region Crop Selection Hint Banner */}
+      {pendingCropTool && (
+        <div className="absolute top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-amber-500/20 backdrop-blur-md border border-amber-400/50 text-amber-200 text-xs font-bold flex items-center gap-3 shadow-xl animate-fade-in">
+          <Crop size={14} className="text-amber-300 shrink-0" />
+          <span>
+            Drag to crop an area for{' '}
+            <strong className="text-white">
+              {pendingCropTool === 'plot'
+                ? 'Plot Math'
+                : pendingCropTool === 'visualize'
+                  ? 'Visualize AI'
+                  : 'OCR & Web Search'}
+            </strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setPendingCropTool(null);
+              setCropStart(null);
+              setCropEnd(null);
+            }}
+            className="px-2 py-0.5 rounded-lg bg-black/30 hover:bg-black/50 text-[11px] text-white border border-white/20 cursor-pointer"
+          >
+            Cancel
+          </button>
         </div>
       )}
 
@@ -1665,11 +2116,10 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                                       e.stopPropagation();
                                       window.open(targetUrl, '_blank', 'noopener,noreferrer');
                                     }}
-                                    className={`text-[10px] px-2.5 py-1 rounded-lg border font-semibold truncate max-w-[260px] cursor-pointer pointer-events-auto transition-all flex items-center gap-1.5 shadow-sm active:scale-95 ${
-                                      isYouTube
+                                    className={`text-[10px] px-2.5 py-1 rounded-lg border font-semibold truncate max-w-[260px] cursor-pointer pointer-events-auto transition-all flex items-center gap-1.5 shadow-sm active:scale-95 ${isYouTube
                                         ? 'bg-rose-500/15 text-rose-400 border-rose-500/30 hover:bg-rose-500/25 hover:border-rose-400'
                                         : 'bg-[var(--card-bg)] text-[var(--accent-primary)] border-[var(--border-subtle)] hover:bg-[var(--accent-primary-soft)]'
-                                    }`}
+                                      }`}
                                     title={`Open ${s.title}: ${targetUrl}`}
                                   >
                                     <span className="shrink-0">{isYouTube ? '▶️' : '🔗'}</span>
@@ -1699,18 +2149,21 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                   />
                   <foreignObject width={cardWidth} height={cardHeight} className="p-4">
                     <div className="flex flex-col h-full justify-between select-none text-[var(--text-primary)]">
+                      {/* Header */}
                       <div
                         onPointerDown={(e) => handleCardDragStart(e, obj.id, geom.x || 140, geom.y || 70)}
                         className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-2.5 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors"
                         title="Click & Drag header to move floating component anywhere on canvas"
                       >
-                        <span className="text-xs font-extrabold text-[var(--accent-primary)] tracking-wider uppercase flex items-center gap-1.5">
-                          <GripHorizontal className="w-4 h-4 opacity-70" />
-                          ✨ AI CONCEPT VISUALIZER
-                        </span>
                         <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold text-[var(--text-primary)] bg-[var(--accent-primary-soft)] px-2.5 py-0.5 rounded-lg border border-[var(--border-subtle)]">
-                            Structured Breakdown
+                          <GripHorizontal className="w-4 h-4 opacity-70 text-[var(--accent-primary)]" />
+                          <span className="text-xs font-extrabold text-[var(--accent-primary)] tracking-wider uppercase flex items-center gap-1.5">
+                            ✨ CONCEPT VISUALIZER
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-lg border border-emerald-500/20">
+                            🎓 Student Friendly
                           </span>
                           <button
                             onClick={(e) => {
@@ -1725,24 +2178,144 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                           </button>
                         </div>
                       </div>
+
+                      {/* Content Body */}
                       <div className="flex-1 w-full min-h-0 overflow-y-auto space-y-3 text-xs pr-1">
-                        <h3 className="font-bold text-base text-[var(--text-primary)]">{geom.concept_title}</h3>
-                        <p className="text-[var(--text-secondary)] leading-relaxed text-xs">{geom.definition}</p>
+                        {geom.recognized_text && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--card-bg)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--accent-primary)]">
+                            <span>OCR:</span>
+                            <span className="font-bold text-[var(--text-primary)]">{geom.recognized_text}</span>
+                          </div>
+                        )}
+                        {/* Concept Title & Definition */}
+                        <div className="space-y-1">
+                          <h3 className="font-extrabold text-base text-[var(--text-primary)] tracking-tight">
+                            {geom.concept_title}
+                          </h3>
+                          <p className="text-[var(--text-secondary)] leading-relaxed text-xs">
+                            {geom.definition}
+                          </p>
+                        </div>
+
+                        {/* Relatable Analogy */}
                         {geom.real_world_analogy && (
-                          <div className="p-3 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-primary)] italic">
-                            💡 {geom.real_world_analogy}
+                          <div className="p-3 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary)]/20 text-xs font-medium text-[var(--text-primary)] leading-relaxed">
+                            💡 <span className="italic">{geom.real_world_analogy}</span>
                           </div>
                         )}
-                        {geom.components && (
-                          <div className="grid grid-cols-3 gap-2.5 pt-1">
-                            {geom.components.map((c: any, idx: number) => (
-                              <div key={idx} className="p-2.5 rounded-xl bg-[var(--card-bg)] border border-[var(--border-subtle)] text-center space-y-1">
-                                <div className="text-xs font-bold text-[var(--accent-primary)] truncate">{c.name}</div>
-                                <div className="text-[10px] text-[var(--text-secondary)] leading-tight">{c.role}</div>
-                              </div>
-                            ))}
+
+                        {/* 3-Part Structural Building Blocks */}
+                        {geom.components && geom.components.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--accent-primary)] block">
+                              Core Building Blocks
+                            </span>
+                            <div className="grid grid-cols-3 gap-2">
+                              {geom.components.map((c: any, idx: number) => (
+                                <div
+                                  key={idx}
+                                  className="p-2.5 rounded-xl bg-[var(--card-bg)] border border-[var(--border-subtle)] space-y-1 relative overflow-hidden group hover:border-[var(--accent-primary)]/50 transition-colors"
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="w-4 h-4 rounded-full bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] text-[10px] font-black flex items-center justify-center shrink-0">
+                                      {idx + 1}
+                                    </span>
+                                    <div className="text-[11px] font-bold text-[var(--text-primary)] truncate">
+                                      {c.name}
+                                    </div>
+                                  </div>
+                                  <div className="text-[10px] text-[var(--text-secondary)] leading-snug line-clamp-3">
+                                    {c.role}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
                           </div>
                         )}
+                      </div>
+                    </div>
+                  </foreignObject>
+                </g>
+              );
+            } else if (geom.card_type === 'ocr_note') {
+              return (
+                <g key={obj.id} transform={`translate(${geom.x}, ${geom.y})`}>
+                  <rect
+                    width={cardWidth}
+                    height={cardHeight}
+                    fill="var(--glass-bg)"
+                    rx={20}
+                    stroke="var(--accent-primary)"
+                    strokeWidth={2}
+                    className="shadow-2xl"
+                  />
+                  <foreignObject width={cardWidth} height={cardHeight} className="p-4">
+                    <div className="flex flex-col h-full justify-between select-none text-[var(--text-primary)]">
+                      <div
+                        onPointerDown={(e) => handleCardDragStart(e, obj.id, geom.x || 150, geom.y || 80)}
+                        className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-2.5 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors"
+                      >
+                        <div className="flex items-center gap-2">
+                          <GripHorizontal className="w-4 h-4 opacity-70 text-[var(--accent-primary)]" />
+                          <span className="text-xs font-extrabold text-[var(--accent-primary)] tracking-wider uppercase">
+                            ✍️ HANDWRITING OCR
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-mono font-bold text-[var(--accent-primary)] bg-[var(--accent-primary-soft)] px-2 py-0.5 rounded-lg border border-[var(--border-subtle)]">
+                            {geom.content_type || 'recognized'}
+                          </span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeCard();
+                            }}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            className="p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-rose-500 hover:border-rose-500 hover:bg-rose-500/10 transition-all cursor-pointer shadow-sm"
+                          >
+                            <X size={16} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex-1 w-full min-h-0 overflow-y-auto space-y-2.5 text-xs pr-1">
+                        <h3 className="font-extrabold text-base text-[var(--text-primary)] font-mono">{geom.title}</h3>
+                        {geom.transcription && geom.transcription !== geom.title && (
+                          <p className="text-[var(--text-primary)] whitespace-pre-wrap leading-relaxed bg-[var(--card-bg)] p-2.5 rounded-xl border border-[var(--border-subtle)]">
+                            {geom.transcription}
+                          </p>
+                        )}
+                        {geom.latex && (
+                          <div className="text-[11px] font-mono text-[var(--accent-primary)] bg-[var(--accent-primary-soft)] px-2.5 py-1.5 rounded-lg">
+                            LaTeX: {geom.latex}
+                          </div>
+                        )}
+                        {geom.summary && (
+                          <p className="text-[var(--text-secondary)] leading-relaxed">{geom.summary}</p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            runVisualizeWithText(geom.transcription || geom.title);
+                          }}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          className="flex-1 py-1.5 px-3 rounded-xl bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] font-bold text-xs hover:opacity-90 cursor-pointer"
+                        >
+                          ✨ Visualize Concept
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            runWebSearchWithText(geom.title);
+                          }}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          className="flex-1 py-1.5 px-3 rounded-xl bg-sky-500/15 text-sky-400 border border-sky-500/30 font-bold text-xs hover:bg-sky-500/25 cursor-pointer"
+                        >
+                          🌐 Web Search
+                        </button>
                       </div>
                     </div>
                   </foreignObject>
@@ -1875,9 +2448,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                           toggleCardMinimize(obj.id);
                         }}
                         onPointerDown={(e) => e.stopPropagation()}
-                        className={`p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-sm hover:scale-105 active:scale-95 flex items-center justify-center ${
-                          isMinimized ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]' : 'bg-[var(--card-bg)] hover:bg-[var(--accent-primary-soft)]'
-                        }`}
+                        className={`p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-sm hover:scale-105 active:scale-95 flex items-center justify-center ${isMinimized ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]' : 'bg-[var(--card-bg)] hover:bg-[var(--accent-primary-soft)]'
+                          }`}
                         title={isMinimized ? "Restore Image Height" : "Minimize Image (-)"}
                       >
                         <Minus size={13} />
@@ -1890,9 +2462,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                           toggleCardMaximize(obj.id);
                         }}
                         onPointerDown={(e) => e.stopPropagation()}
-                        className={`p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-sm hover:scale-105 active:scale-95 flex items-center justify-center ${
-                          isMaximized ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]' : 'bg-[var(--card-bg)] hover:bg-[var(--accent-primary-soft)]'
-                        }`}
+                        className={`p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-sm hover:scale-105 active:scale-95 flex items-center justify-center ${isMaximized ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]' : 'bg-[var(--card-bg)] hover:bg-[var(--accent-primary-soft)]'
+                          }`}
                         title={isMaximized ? "Restore Normal Size" : "Maximize Image (+)"}
                       >
                         <Plus size={13} />
@@ -1943,10 +2514,10 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             const badgeColor = isPdf
               ? 'bg-rose-500/20 text-rose-400 border-rose-500/40'
               : isPpt
-              ? 'bg-amber-500/20 text-amber-400 border-amber-500/40'
-              : isWord
-              ? 'bg-blue-500/20 text-blue-400 border-blue-500/40'
-              : 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40';
+                ? 'bg-amber-500/20 text-amber-400 border-amber-500/40'
+                : isWord
+                  ? 'bg-blue-500/20 text-blue-400 border-blue-500/40'
+                  : 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40';
 
             const badgeLabel = isPdf ? 'PDF' : isPpt ? 'PPT' : isWord ? 'DOCX' : 'DOC';
 
@@ -2015,9 +2586,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                             toggleCardMinimize(obj.id);
                           }}
                           onPointerDown={(e) => e.stopPropagation()}
-                          className={`p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-sm hover:scale-105 active:scale-95 flex items-center justify-center ${
-                            isMinimized ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]' : 'bg-[var(--card-bg)] hover:bg-[var(--accent-primary-soft)]'
-                          }`}
+                          className={`p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-sm hover:scale-105 active:scale-95 flex items-center justify-center ${isMinimized ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]' : 'bg-[var(--card-bg)] hover:bg-[var(--accent-primary-soft)]'
+                            }`}
                           title={isMinimized ? "Restore Document Height" : "Minimize Document (-)"}
                         >
                           <Minus size={13} />
@@ -2030,9 +2600,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                             toggleCardMaximize(obj.id);
                           }}
                           onPointerDown={(e) => e.stopPropagation()}
-                          className={`p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-sm hover:scale-105 active:scale-95 flex items-center justify-center ${
-                            isMaximized ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]' : 'bg-[var(--card-bg)] hover:bg-[var(--accent-primary-soft)]'
-                          }`}
+                          className={`p-1 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-sm hover:scale-105 active:scale-95 flex items-center justify-center ${isMaximized ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]' : 'bg-[var(--card-bg)] hover:bg-[var(--accent-primary-soft)]'
+                            }`}
                           title={isMaximized ? "Restore Normal Size" : "Maximize Document (+)"}
                         >
                           <Plus size={13} />
@@ -2133,6 +2702,20 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             strokeDasharray="4 4"
           />
         )}
+
+        {/* Active Crop Selection Rectangle for AI Analysis Tools */}
+        {pendingCropTool && cropStart && cropEnd && (
+          <rect
+            x={Math.min(cropStart.x, cropEnd.x)}
+            y={Math.min(cropStart.y, cropEnd.y)}
+            width={Math.abs(cropStart.x - cropEnd.x)}
+            height={Math.abs(cropStart.y - cropEnd.y)}
+            fill="rgba(251, 191, 36, 0.12)"
+            stroke="#FBBF24"
+            strokeWidth={2}
+            strokeDasharray="6 4"
+          />
+        )}
       </svg>
 
       {/* Confirm Math Modal */}
@@ -2140,7 +2723,16 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         isOpen={isConfirmOpen}
         onClose={() => setIsConfirmOpen(false)}
         recognizedText={recognizedFormulaText}
+        ocrMetadata={ocrMetadata}
         onConfirm={handleConfirmFormula}
+        onVisualizeText={(text) => {
+          setIsConfirmOpen(false);
+          runVisualizeWithText(text);
+        }}
+        onWebSearchText={(text) => {
+          setIsConfirmOpen(false);
+          runWebSearchWithText(text);
+        }}
       />
 
       {/* Custom Glassmorphic Save Session Modal */}
@@ -2185,7 +2777,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                     is_maximized: existingGeom.is_maximized ?? false
                   })
                 };
-              } catch {}
+              } catch { }
               nextObjects = [...prev];
               nextObjects[existingIndex] = updatedDocObj;
             } else {

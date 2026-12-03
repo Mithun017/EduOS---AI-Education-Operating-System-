@@ -33,6 +33,38 @@ async def seed_data():
         existing_inst = result.scalar_one_or_none()
 
         if existing_inst:
+            # Ensure demo teacher and demo student remain available in the demo institution
+            demo_pw_hash = get_password_hash("password123")
+            demo_defaults = [
+                ("user-teacher-001", "teacher@demo.eduos.ai", "Demo Teacher", UserRole.TEACHER),
+                ("user-student-001", "student@demo.eduos.ai", "Demo Student", UserRole.STUDENT),
+            ]
+            added_demo = False
+            for uid, email_addr, full_name, role_val in demo_defaults:
+                existing_user = (
+                    await session.execute(select(User).where(User.email == email_addr))
+                ).scalar_one_or_none()
+                if not existing_user:
+                    session.add(
+                        User(
+                            id=uid,
+                            institution_id=existing_inst.id,
+                            email=email_addr,
+                            hashed_password=demo_pw_hash,
+                            full_name=full_name,
+                            role=role_val,
+                            tag="demo",
+                            is_active=True,
+                            must_change_password=False,
+                        )
+                    )
+                    added_demo = True
+                elif not getattr(existing_user, "tag", None):
+                    existing_user.tag = "demo"
+                    added_demo = True
+            if added_demo:
+                await session.commit()
+                logger.info("Restored built-in Demo Teacher and Demo Student accounts.")
             logger.info("Database already seeded with demo institution.")
             return
 
@@ -51,9 +83,9 @@ async def seed_data():
         super_admin = User(
             id="user-superadmin-001",
             institution_id=inst.id,
-            email="admin@demo.eduos.ai",
+            email="mithun.m2023ai-ds@sece.ac.in",
             hashed_password=password_hash,
-            full_name="Dr. Aris Thorne (Super Admin)",
+            full_name="Mithun",
             role=UserRole.SUPER_ADMIN
         )
         
@@ -62,8 +94,11 @@ async def seed_data():
             institution_id=inst.id,
             email="teacher@demo.eduos.ai",
             hashed_password=password_hash,
-            full_name="Course Instructor",
-            role=UserRole.TEACHER
+            full_name="Demo Teacher",
+            role=UserRole.TEACHER,
+            tag="demo",
+            is_active=True,
+            must_change_password=False,
         )
 
         student = User(
@@ -71,8 +106,11 @@ async def seed_data():
             institution_id=inst.id,
             email="student@demo.eduos.ai",
             hashed_password=password_hash,
-            full_name="Enrolled Student",
-            role=UserRole.STUDENT
+            full_name="Demo Student",
+            role=UserRole.STUDENT,
+            tag="demo",
+            is_active=True,
+            must_change_password=False,
         )
 
         session.add_all([super_admin, teacher, student])

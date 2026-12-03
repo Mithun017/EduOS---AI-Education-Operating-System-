@@ -1,4 +1,5 @@
 import json
+import time
 import logging
 from typing import Dict, Any, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,6 +10,7 @@ from app.rag.retrieval import retrieve_relevant_chunks
 from app.ai.orchestrator import AIOrchestrator
 from app.ai.providers.base import AIRequest, AIMessage
 from app.features.teacher_assistant.schemas import TeacherAskRequest, TriggerResponseType
+from app.features.admin.telemetry import estimate_tokens, record_telemetry_event
 
 logger = logging.getLogger(__name__)
 
@@ -92,17 +94,35 @@ class TeacherAssistantService:
             max_tokens=600
         )
 
+        started_at = time.time()
         full_prose = ""
         provider_used = "nvidia_nim"
+        prompt_tokens = 0
+        completion_tokens = 0
+        latency_ms = None
         try:
             async for chunk in self.orchestrator.generate_stream(ai_req):
                 if chunk.text:
                     full_prose += chunk.text
                 if chunk.provider_name:
                     provider_used = chunk.provider_name
+                if chunk.prompt_tokens:
+                    prompt_tokens = max(prompt_tokens, chunk.prompt_tokens)
+                if chunk.completion_tokens:
+                    completion_tokens = max(completion_tokens, chunk.completion_tokens)
+                if chunk.latency_ms:
+                    latency_ms = chunk.latency_ms
         except Exception as e:
             logger.warning(f"AI Orchestrator generation fallback: {e}")
             full_prose = f"Teacher Assistant response for '{req.message}'. Grounded context applied."
+
+        if prompt_tokens == 0:
+            prompt_tokens = estimate_tokens(system_prompt) + estimate_tokens(req.message)
+        if completion_tokens == 0:
+            completion_tokens = estimate_tokens(full_prose)
+        if latency_ms is None:
+            latency_ms = max(1, int((time.time() - started_at) * 1000))
+        total_tokens = prompt_tokens + completion_tokens
 
         # 5. Persist Conversation & Message
         conv = Conversation(
@@ -121,10 +141,27 @@ class TeacherAssistantService:
             sender="assistant",
             content=full_prose,
             response_mode=response_mode,
-            provider_used=provider_used
+            provider_used=provider_used,
+            tokens_used=total_tokens,
+            latency_ms=latency_ms,
         )
         self.session.add(msg)
         await self.session.commit()
+
+        await record_telemetry_event(
+            institution_id=institution_id,
+            category="ai_assistant",
+            action=f"teacher_{response_type.value}",
+            session=self.session,
+            user_id=user_id,
+            user_role="teacher",
+            provider_used=provider_used,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            tokens_used=total_tokens,
+            latency_ms=latency_ms,
+            metadata={"topic_id": req.topic_id, "response_mode": response_mode.value},
+        )
 
         return {
             "conversation_id": conv.id,

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, Routes, Route, Navigate } from 'react-router-dom';
 import { useEduOSStore } from './store/store';
+import { refreshAuthSession, checkInRoomTeacher } from './lib/api';
 import { TeacherAssistant } from './features/teacher-assistant/TeacherAssistant';
 import { StudentAssistant } from './features/student-assistant/StudentAssistant';
 import { FloatingChatWidget } from './features/chat/FloatingChatWidget';
@@ -8,18 +9,13 @@ import { ShareClassModal } from './features/canvas/ShareClassModal';
 import { JoinClassModal } from './features/canvas/JoinClassModal';
 import { EndClassModal } from './features/canvas/EndClassModal';
 import { LoginModal } from './features/auth/LoginModal';
+import { AdminPage } from './features/admin/AdminPage';
+import type { AppHeaderControls } from './features/canvas/WorkspaceHeader';
 import {
-  Sun,
-  Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
   PlusCircle,
   Trash2,
   History,
-  FolderOpen,
-  Share2,
-  LogOut,
-  UserCheck
+  FolderOpen
 } from 'lucide-react';
 
 function App() {
@@ -32,15 +28,12 @@ function App() {
     viewMode,
     setViewMode,
     theme,
-    toggleTheme,
     savedCanvasHistory,
     deleteCanvasFromHistory,
     loadCanvasSession,
     roomId,
     roomCode,
-    roomSecret,
     roomRole,
-    studentDisplayName,
     setRoomSession,
     roomWsSend
   } = useEduOSStore();
@@ -52,6 +45,8 @@ function App() {
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
   const [pendingJoinRoomId, setPendingJoinRoomId] = useState<string | null>(null);
   const [pendingJoinRoomSecret, setPendingJoinRoomSecret] = useState<string | null>(null);
+  const confirmedJoinKeyRef = useRef<string | null>(null);
+  const isCreatingRoomRef = useRef(false);
 
   const handleConfirmEndClass = (title: string, saveCanvas: boolean) => {
     if (roomWsSend) {
@@ -62,7 +57,7 @@ function App() {
       });
     }
 
-    setRoomSession({ roomId: null });
+    setRoomSession({ roomId: null, roomSecret: null });
     localStorage.removeItem('eduos_student_name');
     setIsEndClassModalOpen(false);
   };
@@ -73,28 +68,49 @@ function App() {
     const params = new URLSearchParams(location.search);
     const roomParam = params.get('room');
     const secretParam = params.get('secret');
+    const codeParam = params.get('code');
+
+    if (pathname === '/admin') {
+      return;
+    }
 
     if (pathname === '/student' || pathname === '/join' || roomParam) {
       if (viewMode !== 'student') setViewMode('student');
 
       if (roomParam && secretParam) {
-        setUser(null);
-        const savedName = localStorage.getItem('eduos_student_name');
-        const activeName = (savedName && savedName.trim()) || (studentDisplayName && studentDisplayName.trim() !== 'Student' ? studentDisplayName : '');
-
-        setRoomSession({
-          roomId: roomParam,
-          roomCode: 'CLASSROOM',
-          roomSecret: secretParam,
-          roomRole: 'student',
-          studentDisplayName: activeName || 'Student'
-        });
+        const storeState = useEduOSStore.getState();
+        const currentUser = storeState.user;
+        const linkKey = `${roomParam}:${secretParam}`;
         setPendingJoinRoomId(roomParam);
         setPendingJoinRoomSecret(secretParam);
 
-        if (activeName && activeName !== 'Student') {
+        const alreadyVerifiedInStore =
+          storeState.roomId === roomParam &&
+          storeState.roomSecret === secretParam &&
+          storeState.roomRole === 'student';
+
+        if (
+          currentUser?.role === 'student' &&
+          currentUser?.token &&
+          (confirmedJoinKeyRef.current === linkKey || alreadyVerifiedInStore)
+        ) {
+          confirmedJoinKeyRef.current = linkKey;
+          setRoomSession({
+            roomId: roomParam,
+            roomCode: codeParam || storeState.roomCode || 'CLASSROOM',
+            roomSecret: secretParam,
+            roomRole: 'student',
+            studentDisplayName: currentUser.fullName
+          });
           setIsJoinModalOpen(false);
         } else {
+          setRoomSession({
+            roomId: null,
+            roomCode: codeParam || 'CLASSROOM',
+            roomSecret: secretParam,
+            roomRole: 'student',
+            studentDisplayName: currentUser?.role === 'student' ? currentUser.fullName : 'Student'
+          });
           setIsJoinModalOpen(true);
         }
       }
@@ -120,25 +136,128 @@ function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  // Keep real main-app & student JWT sessions fresh (365-day rolling renewal)
+  useEffect(() => {
+    const token = user?.token;
+    if (
+      !token ||
+      token.startsWith('jwt-token') ||
+      token.startsWith('mock') ||
+      token === 'demo-token'
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const renew = async () => {
+      const latestUser = useEduOSStore.getState().user;
+      if (!latestUser?.token || latestUser.token.startsWith('jwt-token')) return;
+      try {
+        const refreshed = await refreshAuthSession(latestUser.token);
+        if (cancelled) return;
+        setUser({
+          ...latestUser,
+          token: refreshed.access_token,
+          role: refreshed.role || latestUser.role,
+          fullName: refreshed.room_number || refreshed.full_name || latestUser.fullName,
+          institutionId: refreshed.institution_id || latestUser.institutionId,
+          email: refreshed.email || latestUser.email,
+          roomNumber: refreshed.room_number || latestUser.roomNumber,
+          activeTeacherEmail: refreshed.active_teacher_email || undefined,
+          activeTeacherName: refreshed.active_teacher_name || undefined,
+          activeTeacherExpiresAt: refreshed.active_teacher_expires_at
+            ? Date.parse(refreshed.active_teacher_expires_at)
+            : undefined,
+        });
+      } catch {
+        // Ignore transient network failures so the active session is never interrupted
+      }
+    };
+
+    renew();
+    const timer = setInterval(renew, 6 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [user?.email, user?.role]);
+
+  // Auto-clear temporary teacher mail ID from a Room session after 1 hour
+  useEffect(() => {
+    if (user?.role !== 'room' || !user.activeTeacherEmail) return;
+
+    const ONE_HOUR_MS = 60 * 60 * 1000;
+    const expiresAt = user.activeTeacherExpiresAt;
+    if (!expiresAt) {
+      setUser({
+        ...user,
+        activeTeacherExpiresAt: Date.now() + ONE_HOUR_MS,
+      });
+      return;
+    }
+
+    const clearExpiredTeacher = async () => {
+      const latestUser = useEduOSStore.getState().user;
+      if (!latestUser || latestUser.role !== 'room' || !latestUser.activeTeacherEmail) return;
+      try {
+        const res = await checkInRoomTeacher(latestUser.token, '');
+        setUser({
+          ...latestUser,
+          token: res.access_token,
+          activeTeacherEmail: undefined,
+          activeTeacherName: undefined,
+          activeTeacherExpiresAt: undefined,
+        });
+      } catch {
+        setUser({
+          ...latestUser,
+          activeTeacherEmail: undefined,
+          activeTeacherName: undefined,
+          activeTeacherExpiresAt: undefined,
+        });
+      }
+    };
+
+    const remainingMs = expiresAt - Date.now();
+    if (remainingMs <= 0) {
+      clearExpiredTeacher();
+      return;
+    }
+
+    const timeout = setTimeout(clearExpiredTeacher, remainingMs);
+    return () => clearTimeout(timeout);
+  }, [user?.role, user?.activeTeacherEmail, user?.activeTeacherExpiresAt]);
+
   const handleLogout = () => {
+    confirmedJoinKeyRef.current = null;
     setUser(null);
     localStorage.removeItem('eduos_student_name');
-    setRoomSession({ roomId: null });
+    setRoomSession({ roomId: null, roomSecret: null });
+    setIsJoinModalOpen(false);
     setIsLoginModalOpen(true);
     navigate('/login');
   };
 
   const handleOpenShareClass = async (openModal: boolean = true) => {
-    if (roomId && roomSecret) {
-      if (openModal) setIsShareModalOpen(true);
-      return;
-    }
+    const currentRoom = useEduOSStore.getState();
+    if (isCreatingRoomRef.current) return;
+    isCreatingRoomRef.current = true;
+
+    const currentUser = currentRoom.user;
+    const roomLabel = currentUser?.roomNumber || (currentUser?.role === 'room' ? currentUser.fullName : undefined);
 
     try {
       const res = await fetch('/api/v1/classroom/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({})
+        body: JSON.stringify({
+          room_id: currentRoom.roomId || undefined,
+          room_number: roomLabel,
+          room_code: roomLabel,
+          institution_id: currentUser?.institutionId || 'demo-inst-001',
+          teacher_email: currentUser?.activeTeacherEmail || (currentUser?.role === 'teacher' ? currentUser.email : undefined),
+          teacher_name: currentUser?.activeTeacherName || (currentUser?.role === 'teacher' ? currentUser.fullName : undefined),
+        })
       });
       const data = await res.json();
       if (data.status === 'success') {
@@ -152,146 +271,61 @@ function App() {
       }
     } catch (e) {
       console.warn("Classroom HTTP create failed, using client room generation", e);
-      const fallbackRoomId = `room-${Math.random().toString(36).substring(2, 8)}`;
-      const fallbackSecret = `sec-${Math.random().toString(36).substring(2, 12)}`;
-      const fallbackCode = `ROOM-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-      setRoomSession({
-        roomId: fallbackRoomId,
-        roomCode: fallbackCode,
-        roomSecret: fallbackSecret,
-        roomRole: 'teacher'
-      });
-      if (openModal) setIsShareModalOpen(true);
+      if (currentRoom.roomId && currentRoom.roomSecret) {
+        if (openModal) setIsShareModalOpen(true);
+      } else {
+        const fallbackRoomId = `room-${Math.random().toString(36).substring(2, 8)}`;
+        const fallbackSecret = `sec-${Math.random().toString(36).substring(2, 12)}`;
+        const fallbackCode = roomLabel || `ROOM-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+        setRoomSession({
+          roomId: fallbackRoomId,
+          roomCode: fallbackCode,
+          roomSecret: fallbackSecret,
+          roomRole: 'teacher'
+        });
+        if (openModal) setIsShareModalOpen(true);
+      }
+    } finally {
+      isCreatingRoomRef.current = false;
     }
   };
 
   const handleJoinClassSubmit = (displayName: string) => {
     if (!pendingJoinRoomId || !pendingJoinRoomSecret) return;
 
-    localStorage.setItem('eduos_student_name', displayName);
+    confirmedJoinKeyRef.current = `${pendingJoinRoomId}:${pendingJoinRoomSecret}`;
+    const existingCode = useEduOSStore.getState().roomCode || 'CLASSROOM';
 
     setRoomSession({
       roomId: pendingJoinRoomId,
-      roomCode: 'CLASSROOM',
+      roomCode: existingCode,
       roomSecret: pendingJoinRoomSecret,
       roomRole: 'student',
       studentDisplayName: displayName
     });
     setViewMode('student');
     setIsJoinModalOpen(false);
-    navigate(`/student?room=${pendingJoinRoomId}&secret=${pendingJoinRoomSecret}`);
+    navigate(`/student?room=${pendingJoinRoomId}&secret=${pendingJoinRoomSecret}&code=${encodeURIComponent(existingCode)}`);
+  };
+
+  if (location.pathname === '/admin') {
+    return <AdminPage />;
+  }
+
+  const appControls: AppHeaderControls = {
+    sidebarOpen,
+    onToggleSidebar: () => setSidebarOpen(!sidebarOpen),
+    onOpenShareClass: () => {
+      handleOpenShareClass(true);
+    },
+    onOpenLogin: () => setIsLoginModalOpen(true),
+    onLogout: handleLogout,
   };
 
   return (
     <div className="flex flex-col h-screen max-h-screen w-screen max-w-[100vw] overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)] transition-colors duration-300">
-      {/* Top Header Bar */}
-      <header className="border-b border-[var(--border-subtle)] bg-[var(--glass-bg)] backdrop-blur-md sticky top-0 z-30 px-3 md:px-4 py-2 flex items-center justify-between gap-2 md:gap-3 shrink-0 flex-wrap sm:flex-nowrap transition-all duration-300">
-        {/* Brand + Sidebar Toggle */}
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-            className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-primary)] transition-all cursor-pointer"
-            title={sidebarOpen ? "Collapse Left Panel" : "Expand Left Panel"}
-          >
-            {sidebarOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeftOpen className="w-4 h-4 text-[var(--accent-primary)]" />}
-          </button>
-
-          <img
-            src="/favicon.svg"
-            alt="EduOS Logo"
-            className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg shadow-sm hover:scale-105 transition-transform"
-          />
-          <div>
-            <h1 className="text-xs sm:text-sm font-bold tracking-tight text-[var(--text-primary)] flex items-center gap-1.5 leading-none">
-              EduOS
-            </h1>
-          </div>
-        </div>
-
-        {/* Global Controls & Active Profile */}
-        <div className="flex items-center gap-2 sm:gap-2.5">
-          {/* Share Class / Share Link Button for Teachers */}
-          {user?.role === 'teacher' && (
-            <div className="flex items-center">
-              <button
-                onClick={() => {
-                  if (!roomId) {
-                    handleOpenShareClass(true);
-                  } else {
-                    setIsShareModalOpen(true);
-                  }
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--accent-primary-soft)] hover:bg-[var(--accent-primary)] hover:text-white text-[var(--accent-primary)] text-xs font-bold transition-all cursor-pointer border border-[var(--border-subtle)] shadow-sm active:scale-95 shrink-0"
-                title={!roomId ? "Start & Share Live Classroom Session" : "Share Live Classroom Session Link"}
-              >
-                <Share2 size={13} className="shrink-0" />
-                <span>{!roomId ? "Share Class" : "Share Link"}</span>
-              </button>
-            </div>
-          )}
-
-          {/* Theme Toggle */}
-          <button
-            onClick={toggleTheme}
-            className="flex items-center justify-center p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-primary)] transition-all cursor-pointer"
-            title={theme === 'light' ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
-          >
-            {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
-          </button>
-
-          {/* Active User or Student Guest details */}
-          {user ? (
-            <div className="flex items-center gap-1.5 bg-[var(--glass-bg)] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)]">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-              <div className="text-left hidden sm:block">
-                <span className="text-[10px] font-semibold text-[var(--text-primary)] block leading-tight truncate max-w-[120px]">
-                  {user.fullName}
-                </span>
-                <span className="text-[8px] text-[var(--text-secondary)] font-mono tracking-wide block leading-none">
-                  Faculty Educator
-                </span>
-              </div>
-              <button
-                onClick={handleLogout}
-                className="p-1 text-[var(--text-secondary)] hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer"
-                title="Log Out / Switch Account"
-              >
-                <LogOut size={13} />
-              </button>
-            </div>
-          ) : roomRole === 'student' ? (
-            <div className="flex items-center gap-1.5 bg-[var(--glass-bg)] px-2.5 py-1 rounded-lg border border-sky-500/30">
-              <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
-              <div className="text-left hidden sm:block">
-                <span className="text-[10px] font-semibold text-sky-300 block leading-tight truncate max-w-[100px]">
-                  {studentDisplayName}
-                </span>
-                <span className="text-[8px] text-[var(--text-secondary)] font-mono tracking-wide block leading-none">
-                  Student View
-                </span>
-              </div>
-              <button
-                onClick={() => setIsLoginModalOpen(true)}
-                className="p-1 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] rounded-lg transition-colors cursor-pointer"
-                title="Switch User / Login as Teacher"
-              >
-                <UserCheck size={13} />
-              </button>
-            </div>
-          ) : (
-            <button
-              onClick={() => setIsLoginModalOpen(true)}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--text-inverse)] font-bold text-[11px] sm:text-xs shadow-sm hover:scale-105 transition-all cursor-pointer"
-            >
-              <UserCheck size={13} />
-              <span>Log In</span>
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* Main Workspace Layout */}
-      <main className="flex-1 flex overflow-hidden p-2 sm:p-3 md:p-4 gap-2 md:gap-4 transition-all duration-300 relative min-h-0">
+      {/* Main Workspace Layout (full height; all controls merged into workspace top bar) */}
+      <main className="flex-1 flex overflow-hidden p-2 sm:p-3 gap-2 md:gap-3 transition-all duration-300 relative min-h-0">
         {/* Mobile Backdrop Overlay */}
         {sidebarOpen && (
           <div
@@ -381,10 +415,19 @@ function App() {
         {/* Feature Workspace with React Router Paths */}
         <div className="flex-1 h-full min-h-0 transition-all duration-300 overflow-hidden">
           <Routes>
-            <Route path="/teacher" element={<TeacherAssistant />} />
-            <Route path="/student" element={<StudentAssistant />} />
-            <Route path="/join" element={<StudentAssistant />} />
-            <Route path="/login" element={viewMode === 'teacher' ? <TeacherAssistant /> : <StudentAssistant />} />
+            <Route path="/teacher" element={<TeacherAssistant appControls={appControls} />} />
+            <Route path="/student" element={<StudentAssistant appControls={appControls} />} />
+            <Route path="/join" element={<StudentAssistant appControls={appControls} />} />
+            <Route
+              path="/login"
+              element={
+                viewMode === 'teacher' ? (
+                  <TeacherAssistant appControls={appControls} />
+                ) : (
+                  <StudentAssistant appControls={appControls} />
+                )
+              }
+            />
             <Route path="*" element={<Navigate to={viewMode === 'student' ? '/student' : '/teacher'} replace />} />
           </Routes>
         </div>
@@ -399,7 +442,13 @@ function App() {
         onClose={() => setIsShareModalOpen(false)}
         onEndClass={() => setIsEndClassModalOpen(true)}
       />
-      <JoinClassModal isOpen={isJoinModalOpen} roomCode={roomCode || 'CLASSROOM'} onJoin={handleJoinClassSubmit} />
+      <JoinClassModal
+        isOpen={isJoinModalOpen}
+        roomId={pendingJoinRoomId}
+        roomSecret={pendingJoinRoomSecret}
+        roomCode={roomCode || 'CLASSROOM'}
+        onJoin={handleJoinClassSubmit}
+      />
       <EndClassModal
         isOpen={isEndClassModalOpen}
         onClose={() => setIsEndClassModalOpen(false)}

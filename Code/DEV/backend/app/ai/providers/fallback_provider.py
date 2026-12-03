@@ -30,6 +30,18 @@ class FallbackLocalProvider:
 
     def _build_json_response(self, prompt: str) -> str:
         prompt_lower = prompt.lower()
+        if "ocr" in prompt_lower or "transcribe" in prompt_lower or "handwriting" in prompt_lower:
+            data = {
+                "formula_text": "Handwritten Notes",
+                "content_type": "handwritten_text",
+                "transcription": "Handwritten Notes (offline fallback)",
+                "latex": None,
+                "plottable_expression": None,
+                "summary": "Offline fallback active — no live vision AI provider could be reached.",
+                "concepts": [],
+                "detected_language": "en"
+            }
+            return json.dumps(data)
         if "roadmap" in prompt_lower:
             data = {
                 "nodes": [
@@ -68,10 +80,16 @@ class FallbackLocalProvider:
                     {"title": "Interactive Code Repository & Lab Manual", "type": "lab", "url_or_ref": "github/lab_manual"}
                 ]
             }
-        elif "question" in prompt_lower:
+        elif "visual" in prompt_lower or "concept" in prompt_lower or "analogy" in prompt_lower:
             data = {
-                "question": "What is the primary operational trade-off when optimizing system throughput vs latency?",
-                "expected_answer_hint": "Throughput emphasizes batch processing volume; latency prioritizes immediate response time."
+                "concept_title": "Interactive Whiteboard Concept",
+                "definition": "Structured analysis of core principles and key mechanisms extracted from the canvas.",
+                "real_world_analogy": "Analogy: Like blueprints in architecture, visual models clarify how components connect and work together.",
+                "components": [
+                    {"name": "Foundations", "role": "Core starting principles"},
+                    {"name": "Mechanics", "role": "Operational workflow & execution"},
+                    {"name": "Applications", "role": "Real-world problem solving"}
+                ]
             }
         else:
             data = {
@@ -87,6 +105,10 @@ class FallbackLocalProvider:
 
     def _build_text_response(self, prompt: str) -> str:
         clean_topic = prompt.strip()
+        if "transcribe" in clean_topic.lower() or "canvas" in clean_topic.lower() or "formula" in clean_topic.lower():
+            return "Handwritten Notes"
+        if len(clean_topic) > 60:
+            clean_topic = clean_topic[:50] + "..."
         return (
             f"Here is an explanation for **{clean_topic}**:\n\n"
             f"1. **Core Concept**: The topic centers on fundamental principles that govern theoretical structure and practical execution.\n"
