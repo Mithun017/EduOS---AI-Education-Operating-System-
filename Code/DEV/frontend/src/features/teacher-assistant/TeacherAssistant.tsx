@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useEduOSStore } from '../../store/store';
-import { Network } from 'lucide-react';
+import { BookOpen } from 'lucide-react';
 import { DrawingCanvas } from '../canvas/DrawingCanvas';
 import { SecondBrainGraphModal } from '../canvas/SecondBrainGraphModal';
 import { WorkspaceHeader, type AppHeaderControls } from '../canvas/WorkspaceHeader';
@@ -31,10 +31,10 @@ export const TeacherAssistant: React.FC<TeacherAssistantProps> = ({ appControls 
             <button
               onClick={() => setIsGraphicalViewOpen(true)}
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[10px] font-bold border border-[var(--border-subtle)] bg-[var(--glass-bg)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] transition-all cursor-pointer shadow-sm hover:scale-105"
-              title="Open Second Brain Knowledge Graph (Nodes & Edges)"
+              title="Open Teacher Resource Studio (Roadmap, Teaching Content, PPT & Images)"
             >
-              <Network className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-              <span>Graphical View</span>
+              <BookOpen className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+              <span>Resource Studio</span>
             </button>
 
             <div className="flex items-center gap-1 bg-[var(--glass-bg)] px-2 py-1.5 rounded-xl border border-[var(--border-subtle)]">

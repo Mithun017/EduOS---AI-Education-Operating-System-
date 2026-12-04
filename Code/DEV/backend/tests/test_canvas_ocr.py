@@ -191,3 +191,185 @@ def test_plot_formula_endpoint_valid_and_invalid_expressions():
         json={"formula_text": "__import__('os').system('echo hi')"},
     )
     assert unsafe_eq.status_code == 400
+
+
+def test_teacher_resource_studio_endpoints(monkeypatch):
+    import zipfile
+    import io
+
+    async def fake_stream(self, request):
+        if "presentation slides" in (request.system_prompt or "").lower():
+            payload = {
+                "title": "Backpropagation",
+                "subtitle": "Lecture Deck",
+                "slides": [
+                    {"title": "Intro", "bullets": ["Chain rule", "Gradients"], "speaker_notes": "Start with 1D."}
+                ],
+            }
+        else:
+            payload = {
+                "title": "Lecture: Backpropagation",
+                "overview": "How neural nets compute gradients.",
+                "learning_objectives": ["Understand chain rule"],
+                "key_concepts": [{"term": "Gradient", "explanation": "Rate of change"}],
+                "worked_example": {"problem": "Compute dL/dw", "solution_steps": ["Step 1", "Step 2"]},
+                "board_summary": ["Forward pass", "Backward pass"],
+                "quiz_questions": [{"question": "What is used?", "answer": "Chain rule"}],
+            }
+        yield AIChunk(text=json.dumps(payload), provider_name="nvidia_nim")
+        yield AIChunk(text="", is_final=True, provider_name="nvidia_nim")
+
+    monkeypatch.setattr(AIOrchestrator, "generate_stream", fake_stream)
+
+    res_content = client.post("/api/v1/canvas/teacher-resources", json={"topic": "Backpropagation"})
+    assert res_content.status_code == 200
+    assert res_content.json()["title"] == "Lecture: Backpropagation"
+
+    res_outline = client.post("/api/v1/canvas/ppt-outline", json={"topic": "Backpropagation", "slide_count": 4})
+    assert res_outline.status_code == 200
+    assert len(res_outline.json()["slides"]) == 1
+
+    res_pptx = client.post(
+        "/api/v1/canvas/generate-ppt",
+        json={
+            "topic": "Backpropagation",
+            "slides": [{"title": "Intro", "bullets": ["Chain rule", "Gradients"]}],
+        },
+    )
+    assert res_pptx.status_code == 200
+    assert res_pptx.content[:2] == b"PK"
+    with zipfile.ZipFile(io.BytesIO(res_pptx.content), "r") as zf:
+        names = zf.namelist()
+        assert "[Content_Types].xml" in names
+        assert "ppt/presentation.xml" in names
+        assert "ppt/slides/slide1.xml" in names
+        assert "ppt/slides/slide2.xml" in names
+
+    from app.rag.tavily_client import IsolatedTavilyClient
+    monkeypatch.setattr(
+        IsolatedTavilyClient,
+        "search_images_and_resources",
+        lambda self, q, max_results=6: {
+            "images": [{"url": "https://example.com/diagram.png", "description": "Diagram"}],
+            "resources": [{"title": "Guide", "url": "https://example.com", "snippet": "Notes"}],
+        },
+    )
+    res_img = client.post("/api/v1/canvas/fetch-images", json={"query": "Backpropagation"})
+    assert res_img.status_code == 200
+    assert len(res_img.json()["images"]) == 1
+
+
+def test_ask_about_canvas_recovers_truncated_json_and_strips_markdown(monkeypatch):
+    truncated = (
+        '{\n  "answer": "The whiteboard shows **x = y**. This is a **linear equation**, not a parabola.\\n\\n'
+        '* Plot a parabola with y = x²\\n'
+        'If you want a **parabolic graph**, use y = x^2.\\n\\n**How to plot x = y² ('
+    )
+
+    async def fake_stream(self, request):
+        assert request.disable_thinking is True
+        assert request.max_tokens >= 2000
+        yield AIChunk(text=truncated, provider_name="nvidia_nim")
+        yield AIChunk(text="", is_final=True, provider_name="nvidia_nim")
+
+    monkeypatch.setattr(AIOrchestrator, "generate_stream", fake_stream)
+
+    res = client.post(
+        "/api/v1/canvas/ask-about-canvas",
+        json={
+            "question": "do plot this in a parabolic graph",
+            "role": "teacher",
+            "image_base64": "ZmFrZQ==",
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert "{" not in body["answer"]
+    assert '"answer"' not in body["answer"]
+    assert "**" not in body["answer"]
+    assert "\\n" not in body["answer"]
+    assert "linear equation" in body["answer"]
+    assert "• Plot a parabola with y = x²" in body["answer"]
+
+
+def test_all_four_canvas_ai_tools_return_clean_structured_responses(monkeypatch):
+    async def fake_stream(self, request):
+        sys_prompt = (request.system_prompt or "").lower()
+        if "research assistant" in sys_prompt:
+            payload = {
+                "title": "**Quadratic Parabola** Overview",
+                "summary": "A **parabola** is symmetric about its vertex.",
+                "key_points": ["* Standard form: `y = a*x^2`", "**Vertex** at (0, 0)"],
+                "sources": [],
+            }
+        elif "visual concept breakdown" in sys_prompt:
+            payload = {
+                "recognized_text": "y = x^2",
+                "concept_title": "**Quadratic Function**",
+                "definition": "Produces a smooth *U-shaped* curve.",
+                "real_world_analogy": "Analogy: **Satellite dish** focusing signals.",
+                "components": [
+                    {"name": "**Vertex**", "role": "Turning point `(0, 0)`"},
+                    {"name": "Axis", "role": "Mirror symmetry line"},
+                    {"name": "Focus", "role": "Focal point"},
+                ],
+            }
+        elif "transcription engine" in sys_prompt:
+            payload = {
+                "formula_text": "y = x^2",
+                "content_type": "math_equation",
+                "transcription": "y = x^2",
+                "latex": "y = x^2",
+                "plottable_expression": "x^2",
+                "summary": "**Parabola** curve equation.",
+                "concepts": ["**Parabola**"],
+                "detected_language": "math",
+            }
+        else:
+            payload = {
+                "answer": "Plotted **y = x²** on the whiteboard.",
+                "board_summary": "Equation **x = y** updated to parabola",
+                "key_points": ["* Vertex at origin"],
+                "follow_up_suggestions": ["Shift parabola right by 2"],
+                "plottable_expression": "x^2",
+                "plot_title": "y = x² (Parabolic Graph)",
+            }
+        yield AIChunk(text=json.dumps(payload), provider_name="nvidia_nim")
+        yield AIChunk(text="", is_final=True, provider_name="nvidia_nim")
+
+    monkeypatch.setattr(AIOrchestrator, "generate_stream", fake_stream)
+    from app.rag.tavily_client import IsolatedTavilyClient
+    monkeypatch.setattr(
+        IsolatedTavilyClient,
+        "search_external_resources",
+        lambda self, q, max_results=3: [{"title": "Parabola Guide", "url": "https://example.com/parabola"}],
+    )
+
+    # 1. Plot Math (recognize + plot)
+    rec_res = client.post("/api/v1/canvas/s1/recognize-formula", json={"strokes_json": "[]"})
+    assert rec_res.status_code == 200
+    assert rec_res.json()["plottable_expression"] == "x^2"
+    assert "**" not in (rec_res.json()["summary"] or "")
+
+    plot_res = client.post("/api/v1/canvas/s1/plot", json={"formula_text": "y = x^2"})
+    assert plot_res.status_code == 200
+    assert plot_res.json()["chart_type"] == "line"
+
+    # 2. Visualize AI
+    vis_res = client.post("/api/v1/canvas/visualize", json={"text": "y = x^2"})
+    assert vis_res.status_code == 200
+    assert vis_res.json()["concept_title"] == "Quadratic Function"
+    assert "*" not in vis_res.json()["definition"]
+
+    # 3. Web Search
+    ws_res = client.post("/api/v1/canvas/web-search", json={"query": "Parabola"})
+    assert ws_res.status_code == 200
+    assert "**" not in ws_res.json()["title"]
+    assert "`" not in ws_res.json()["key_points"][0]
+
+    # 4. Do
+    do_res = client.post("/api/v1/canvas/ask-about-canvas", json={"question": "Plot a parabola", "role": "teacher"})
+    assert do_res.status_code == 200
+    assert do_res.json()["plottable_expression"] == "x^2"
+    assert do_res.json()["plot_title"] == "y = x² (Parabolic Graph)"
+    assert "**" not in do_res.json()["answer"]

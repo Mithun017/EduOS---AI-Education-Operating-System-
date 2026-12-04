@@ -1,7 +1,7 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
 import { getStroke } from 'perfect-freehand';
 import * as math from 'mathjs';
-import { X, GripHorizontal, Minus, Plus, Edit3, Crop } from 'lucide-react';
+import { X, GripHorizontal, Minus, Plus, Edit3, Crop, Wand2, Send } from 'lucide-react';
 import mammoth from 'mammoth';
 import { useEduOSStore } from '../../store/store';
 import { ShapeToolbar, type AnalysisToolKind } from './ShapeToolbar';
@@ -10,7 +10,7 @@ import { SaveCanvasModal } from './SaveCanvasModal';
 import { SecondBrainGraphModal } from './SecondBrainGraphModal';
 import { DocumentCanvasModal } from './DocumentCanvasModal';
 import type { DocumentAnnotationData } from './DocumentCanvasModal';
-import { fetchCanvasSession, saveCanvasObjects, recognizeFormula, searchWebForSelection, visualizeConceptForSelection, sendCanvasHeartbeat } from '../../lib/api';
+import { fetchCanvasSession, saveCanvasObjects, recognizeFormula, searchWebForSelection, visualizeConceptForSelection, askAboutCanvas, sendCanvasHeartbeat } from '../../lib/api';
 import type { CanvasObject, RecognizeFormulaResult } from '../../lib/api';
 import { ChartCard } from '../teacher-assistant/ResponseRenderers';
 
@@ -19,6 +19,112 @@ interface Point {
   y: number;
   pressure?: number;
 }
+
+const sanitizeAiText = (raw?: string | null): string => {
+  if (!raw) return '';
+  let s = String(raw).trim();
+  if (!s) return '';
+
+  // Rescue accidentally leaked JSON wrapper like {"answer": "..."} or truncated {"answer": "...
+  if (s.startsWith('{') && s.includes('"answer"')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (parsed && typeof parsed.answer === 'string') {
+        s = parsed.answer;
+      }
+    } catch {
+      const m = s.match(/"answer"\s*:\s*"((?:\\.|[^"\\])*)(?:"|$)/);
+      if (m && m[1]) {
+        s = m[1];
+      }
+    }
+  }
+
+  s = s.replace(/```(?:json|latex|markdown|text)?\s*/gi, '').replace(/```/g, '');
+  if (s.includes('\\n') || s.includes('\\t') || s.includes('\\"')) {
+    s = s
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '  ')
+      .replace(/\\"/g, '"')
+      .replace(/\\'/g, "'");
+  }
+  s = s.replace(/^\s*[*-]\s+/gm, '• ');
+  s = s.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+  s = s.replace(/\*\*([^*]+?)\*\*/g, '$1').replace(/\*\*/g, '');
+  s = s.replace(/__([^_\n]+?)__/g, '$1');
+  s = s.replace(/(?<!\S)\*([^*\n]+?)\*(?!\S)/g, '$1');
+  s = s.replace(/`([^`\n]+?)`/g, '$1').replace(/`/g, '');
+  s = s.replace(/(?:^\*+|\*+$)/gm, '');
+  s = s.replace(/\n{3,}/g, '\n\n');
+  return s.trim();
+};
+
+const buildPlotCardFromExpression = (
+  rawExpr: string,
+  displayTitle: string,
+  x: number,
+  y: number,
+  orderIndex: number
+): CanvasObject | null => {
+  const cleaned = rawExpr.trim();
+  if (!cleaned) return null;
+
+  let candidate = cleaned;
+  const parts = candidate.split('=');
+  if (parts.length > 1) {
+    const lhs = parts[0].trim().toLowerCase();
+    const rhs = parts[parts.length - 1].trim();
+    if (lhs === 'y' || lhs === 'f(x)') {
+      candidate = rhs;
+    } else if (parts.length > 1) {
+      return null;
+    }
+  }
+
+  const mathExpr = candidate
+    .replace(/²/g, '^2')
+    .replace(/³/g, '^3')
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/−/g, '-')
+    .replace(/(\d+)([a-zA-Z])/g, '$1*$2')
+    .trim();
+
+  if (!mathExpr) return null;
+
+  const series: number[] = [];
+  const labels: string[] = [];
+  for (let vx = -8; vx <= 8; vx += 0.5) {
+    try {
+      const result = math.evaluate(mathExpr, { x: vx });
+      if (typeof result === 'number' && Number.isFinite(result)) {
+        series.push(Number(result.toFixed(4)));
+        labels.push(vx.toString());
+      }
+    } catch {
+      // Skip domain errors
+    }
+  }
+
+  if (series.length < 2) return null;
+
+  return {
+    id: `obj-${crypto.randomUUID()}`,
+    type: 'formula',
+    geometry_json: JSON.stringify({
+      formula_text: sanitizeAiText(displayTitle) || cleaned,
+      chart_type: 'line',
+      labels,
+      series,
+      x,
+      y,
+      w: 520,
+      h: 360,
+    }),
+    order_index: orderIndex,
+  };
+};
 
 interface DrawingCanvasProps {
   conversationId?: string | null;
@@ -51,7 +157,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     setRoomChatMessages,
     setRoomWsSend,
     setRoomSession,
-    setCaptureCanvasSnapshot
+    setCaptureCanvasSnapshot,
+    pendingBoardObject,
+    queueBoardObject
   } = useEduOSStore();
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -85,6 +193,112 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
+  useEffect(() => {
+    if (!pendingBoardObject) return;
+    const base = objectsRef.current || [];
+    const nextObj: CanvasObject = {
+      ...pendingBoardObject,
+      order_index: base.length,
+    };
+    pushToHistory([...base, nextObj]);
+    queueBoardObject(null);
+  }, [pendingBoardObject]);
+
+  // Vertical Infinite Page Scroll, Auto-Scroll & 2-Finger Touch State
+  const [scrollY, setScrollY] = useState<number>(0);
+  const scrollYRef = useRef<number>(0);
+  const [viewportHeight, setViewportHeight] = useState<number>(640);
+  const scrollAnimRef = useRef<number | null>(null);
+  const activeTouchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const isTwoFingerScrollingRef = useRef<boolean>(false);
+  const lastTwoFingerYRef = useRef<number | null>(null);
+  const scrollbarTrackRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const svgEl = canvasRef.current;
+    if (!svgEl) return;
+    const updateHeight = () => {
+      const h = svgEl.getBoundingClientRect().height;
+      if (h > 0) setViewportHeight(h);
+    };
+    updateHeight();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(updateHeight);
+      observer.observe(svgEl);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', updateHeight);
+    return () => window.removeEventListener('resize', updateHeight);
+  }, []);
+
+  const maxContentY = useMemo(() => {
+    let maxY = 0;
+    for (const obj of objects) {
+      try {
+        const g = JSON.parse(obj.geometry_json);
+        if (obj.type === 'stroke' && Array.isArray(g)) {
+          for (const p of g) {
+            if (p && typeof p.y === 'number' && p.y > maxY) maxY = p.y;
+          }
+        } else if (obj.type === 'shape') {
+          if (obj.recognized_as === 'circle' && typeof g.cy === 'number') {
+            maxY = Math.max(maxY, g.cy + (g.r || 0));
+          } else if (obj.recognized_as === 'rectangle' && typeof g.y === 'number') {
+            maxY = Math.max(maxY, g.y + (g.h || 0));
+          } else if (typeof g.y1 === 'number' || typeof g.y2 === 'number') {
+            maxY = Math.max(maxY, g.y1 || 0, g.y2 || 0);
+          }
+        } else if ((obj.type === 'formula' || obj.type === 'text') && typeof g.y === 'number') {
+          maxY = Math.max(maxY, g.y + (g.h || 380));
+        }
+      } catch {
+        // ignore malformed object geometry
+      }
+    }
+    return maxY;
+  }, [objects]);
+
+  const virtualCanvasHeight = Math.max(
+    viewportHeight * 1.5,
+    maxContentY + viewportHeight * 0.6,
+    scrollY + viewportHeight
+  );
+  const maxScrollY = Math.max(1, Math.round(virtualCanvasHeight - viewportHeight));
+
+  const setClampedScrollY = useCallback((nextY: number, allowBeyondCurrentMax = false) => {
+    const upperBound = allowBeyondCurrentMax ? Math.max(maxScrollY, nextY) : maxScrollY;
+    const clamped = Math.max(0, Math.min(upperBound, Math.round(nextY)));
+    scrollYRef.current = clamped;
+    setScrollY(clamped);
+  }, [maxScrollY]);
+
+  const smoothScrollTo = useCallback((targetY: number) => {
+    if (scrollAnimRef.current !== null) {
+      cancelAnimationFrame(scrollAnimRef.current);
+      scrollAnimRef.current = null;
+    }
+    const startY = scrollYRef.current;
+    const endY = Math.max(0, Math.round(targetY));
+    if (Math.abs(endY - startY) < 2) {
+      setClampedScrollY(endY, true);
+      return;
+    }
+    const durationMs = 240;
+    const startTime = performance.now();
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const val = startY + (endY - startY) * eased;
+      setClampedScrollY(val, true);
+      if (t < 1) {
+        scrollAnimRef.current = requestAnimationFrame(step);
+      } else {
+        scrollAnimRef.current = null;
+      }
+    };
+    scrollAnimRef.current = requestAnimationFrame(step);
+  }, [setClampedScrollY]);
+
   const handleCardDragStart = (e: React.PointerEvent, objId: string, currentX: number, currentY: number) => {
     e.stopPropagation();
     canvasRef.current?.setPointerCapture(e.pointerId);
@@ -111,6 +325,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isGraphicalViewOpen, setIsGraphicalViewOpen] = useState(false);
   const [activeDocumentModal, setActiveDocumentModal] = useState<DocumentAnnotationData | null>(null);
+  const [doPromptState, setDoPromptState] = useState<{
+    overrideObjs?: CanvasObject[];
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+  } | null>(null);
+  const [doInstructionInput, setDoInstructionInput] = useState('');
 
   // Auto-save debounce timer
   const saveTimerRef = useRef<any>(null);
@@ -646,12 +865,12 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     return { recognized_as: null, geometry: rawPoints };
   };
 
-  // Pointer event coordinate translation
+  // Pointer event coordinate translation (accounts for vertical scrollY)
   const getCoordinatesFromEvent = (e: React.PointerEvent<SVGSVGElement>): Point => {
     if (!canvasRef.current) return { x: 0, y: 0 };
     const rect = canvasRef.current.getBoundingClientRect();
     let x = e.clientX - rect.left;
-    let y = e.clientY - rect.top;
+    let y = e.clientY - rect.top + scrollYRef.current;
 
     if (snapToGrid) {
       x = Math.round(x / 20) * 20;
@@ -663,7 +882,22 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   // Pointer event handlers
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    // STUDENT READ-ONLY UX GUARD
+    if (e.pointerType === 'touch') {
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activeTouchPointersRef.current.size >= 2) {
+        // Enter 2-finger vertical scroll gesture and cancel any accidental 1-finger ink stroke
+        const pts = Array.from(activeTouchPointersRef.current.values());
+        const avgY = pts.reduce((sum, p) => sum + p.y, 0) / pts.length;
+        isTwoFingerScrollingRef.current = true;
+        lastTwoFingerYRef.current = avgY;
+        setIsDrawing(false);
+        setCurrentPoints([]);
+        e.preventDefault();
+        return;
+      }
+    }
+
+    // STUDENT READ-ONLY UX GUARD (after 2-finger scroll check so students can still gesture-scroll)
     if (roomRole === 'student') return;
 
     e.preventDefault();
@@ -692,6 +926,22 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (!canvasRef.current) return;
+
+    if (e.pointerType === 'touch' && activeTouchPointersRef.current.has(e.pointerId)) {
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (isTwoFingerScrollingRef.current && activeTouchPointersRef.current.size >= 2) {
+        const pts = Array.from(activeTouchPointersRef.current.values());
+        const avgY = pts.reduce((sum, p) => sum + p.y, 0) / pts.length;
+        if (lastTwoFingerYRef.current !== null) {
+          const deltaY = lastTwoFingerYRef.current - avgY;
+          if (Math.abs(deltaY) > 0.5) {
+            setClampedScrollY(scrollYRef.current + deltaY);
+          }
+        }
+        lastTwoFingerYRef.current = avgY;
+        return;
+      }
+    }
 
     if (draggingCardId) {
       const newX = Math.max(10, e.clientX - dragOffset.x);
@@ -781,7 +1031,20 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
-    canvasRef.current?.releasePointerCapture(e.pointerId);
+    if (e.pointerType === 'touch') {
+      activeTouchPointersRef.current.delete(e.pointerId);
+      if (activeTouchPointersRef.current.size < 2 && isTwoFingerScrollingRef.current) {
+        isTwoFingerScrollingRef.current = false;
+        lastTwoFingerYRef.current = null;
+        return;
+      }
+    }
+
+    try {
+      canvasRef.current?.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture was not set (e.g. touch scroll)
+    }
 
     if (draggingCardId) {
       setDraggingCardId(null);
@@ -852,9 +1115,30 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         };
 
         pushToHistory([...objects, newObj]);
+
+        // Auto-scroll down ~half a page when writing reaches the bottom of the visible canvas
+        const strokeMaxY = currentPoints.reduce((m, p) => (p.y > m ? p.y : m), 0);
+        const vpH = canvasRef.current?.getBoundingClientRect().height || viewportHeight;
+        const visibleBottom = scrollYRef.current + vpH;
+        const bottomTriggerThreshold = Math.max(70, vpH * 0.14);
+        if (strokeMaxY >= visibleBottom - bottomTriggerThreshold) {
+          smoothScrollTo(scrollYRef.current + Math.round(vpH * 0.5));
+        }
       }
       setCurrentPoints([]);
     }
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      activeTouchPointersRef.current.delete(e.pointerId);
+      if (activeTouchPointersRef.current.size < 2) {
+        isTwoFingerScrollingRef.current = false;
+        lastTwoFingerYRef.current = null;
+      }
+    }
+    setIsDrawing(false);
+    setCurrentPoints([]);
   };
 
   // Erasing function
@@ -1180,7 +1464,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       setIsConfirmOpen(true);
     } catch (err: any) {
       console.error("Formula recognition failed:", err);
-      setAnalysisError(err?.message || "Plot Math / OCR failed. Please check the backend connection.");
+      setAnalysisError(err?.message || "Plot Math failed. Please check the backend connection.");
       setTimeout(() => setAnalysisError(null), 5000);
     } finally {
       setIsRecognizing(false);
@@ -1199,14 +1483,16 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         type: 'formula',
         geometry_json: JSON.stringify({
           card_type: 'web_search',
-          title: data.title || `OCR Web Search: ${data.recognized_text || queryTopic}`,
-          query: data.recognized_text || queryTopic,
-          summary: data.summary || `Real-time web search results and grounded AI analysis for '${queryTopic}'.`,
-          key_points: data.key_points || [
-            `Recognized Handwriting / Graph Query: "${data.recognized_text || queryTopic}"`,
-            `Grounded AI Synthesis: Analyzed top web sources for ${data.recognized_text || queryTopic}.`,
-            `Key Takeaways: Structured research notes & live references.`
-          ],
+          title: sanitizeAiText(data.title) || `Web Search: ${sanitizeAiText(data.recognized_text) || queryTopic}`,
+          query: sanitizeAiText(data.recognized_text) || queryTopic,
+          summary: sanitizeAiText(data.summary) || `Real-time web search results and grounded AI analysis for '${queryTopic}'.`,
+          key_points: (data.key_points || []).map((pt: string) => sanitizeAiText(pt)).filter(Boolean).length > 0
+            ? (data.key_points || []).map((pt: string) => sanitizeAiText(pt)).filter(Boolean)
+            : [
+              `Recognized Query: "${sanitizeAiText(data.recognized_text) || queryTopic}"`,
+              `Grounded AI Synthesis: Analyzed top web sources for ${sanitizeAiText(data.recognized_text) || queryTopic}.`,
+              `Key Takeaways: Structured research notes & live references.`
+            ],
           sources: data.sources || [
             { title: "Authoritative Reference", url: "https://wikipedia.org" }
           ],
@@ -1221,8 +1507,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       pushToHistory([...currentObjs, newCardObj]);
       setSelectedObjectIds(new Set());
     } catch (err: any) {
-      console.error("OCR Web search failed:", err);
-      setAnalysisError(err?.message || "OCR & Web Search failed. Please check your connection.");
+      console.error("Web search failed:", err);
+      setAnalysisError(err?.message || "Web Search failed. Please check your connection.");
       setTimeout(() => setAnalysisError(null), 5000);
     } finally {
       setIsRecognizing(false);
@@ -1259,11 +1545,14 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         type: 'formula',
         geometry_json: JSON.stringify({
           card_type: 'visualizer',
-          recognized_text: data.recognized_text || queryTopic,
-          concept_title: data.concept_title || queryTopic,
-          definition: data.definition,
-          real_world_analogy: data.real_world_analogy,
-          components: data.components || [],
+          recognized_text: sanitizeAiText(data.recognized_text) || queryTopic,
+          concept_title: sanitizeAiText(data.concept_title) || queryTopic,
+          definition: sanitizeAiText(data.definition),
+          real_world_analogy: sanitizeAiText(data.real_world_analogy),
+          components: (data.components || []).map((c: any) => ({
+            name: sanitizeAiText(c?.name),
+            role: sanitizeAiText(c?.role),
+          })),
           x: 140,
           y: 70,
           w: 540,
@@ -1301,6 +1590,106 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     await runVisualizeWithText(fallbackTopic, base64Img, strokesJson);
   };
 
+  const handleOpenDoPrompt = (
+    overrideObjs?: CanvasObject[],
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number }
+  ) => {
+    setDoInstructionInput('');
+    setDoPromptState({ overrideObjs, cropBounds });
+  };
+
+  const handleRunDoInstruction = async (
+    rawInstruction: string,
+    explicitContext?: { overrideObjs?: CanvasObject[]; cropBounds?: { minX: number; minY: number; maxX: number; maxY: number } }
+  ) => {
+    const instruction = rawInstruction.trim();
+    const activeCtx = explicitContext || doPromptState;
+    if (!instruction || !activeCtx) return;
+    const { overrideObjs, cropBounds } = activeCtx;
+    setDoPromptState(null);
+    setDoInstructionInput('');
+    setAnalysisError(null);
+    setIsRecognizing(true);
+
+    try {
+      const currentObjs = objectsRef.current || objects;
+      const strokeObjects = overrideObjs
+        ? overrideObjs
+        : currentObjs.filter((o) => o.type === 'stroke' || o.type === 'shape' || o.type === 'text' || o.type === 'formula');
+
+      const hasContent = Boolean(cropBounds || strokeObjects.length > 0 || currentObjs.length > 0);
+      const base64Img = hasContent ? await getCanvasImageBase64(overrideObjs, cropBounds) : undefined;
+      const strokesJson = strokeObjects.length > 0 ? JSON.stringify(strokeObjects) : undefined;
+
+      const data = await askAboutCanvas(user?.token || '', {
+        question: instruction,
+        role: viewMode === 'student' ? 'student' : 'teacher',
+        topic_name: selectedTopic?.name || 'Whiteboard',
+        image_base64: base64Img,
+        strokes_json: strokesJson,
+        room_number: user?.roomNumber || (user?.role === 'room' ? user.fullName : roomCode || undefined),
+        teacher_email: user?.activeTeacherEmail || (user?.role === 'teacher' ? user.email : undefined),
+      });
+
+      const targetX = cropBounds ? Math.max(40, Math.round(cropBounds.minX)) : 120;
+      const targetY = cropBounds
+        ? Math.max(40, Math.round(cropBounds.maxY + 20))
+        : Math.max(70, Math.round(scrollYRef.current + 70));
+
+      const cleanAnswer = sanitizeAiText(data.answer);
+      const cleanBoardSummary = sanitizeAiText(data.board_summary);
+      const cleanKeyPoints = (data.key_points || []).map((p) => sanitizeAiText(p)).filter(Boolean);
+      const cleanFollowUps = (data.follow_up_suggestions || []).map((f) => sanitizeAiText(f)).filter(Boolean);
+      const plotExpr = data.plottable_expression?.trim() || null;
+      const plotTitle = sanitizeAiText(data.plot_title) || (plotExpr ? `y = ${plotExpr}` : null);
+
+      const newDoCard: CanvasObject = {
+        id: `obj-${crypto.randomUUID()}`,
+        type: 'formula',
+        geometry_json: JSON.stringify({
+          card_type: 'ocr_note',
+          content_type: 'ai_do',
+          title: instruction,
+          transcription: cleanAnswer,
+          board_summary: cleanBoardSummary || null,
+          key_points: cleanKeyPoints,
+          follow_up_suggestions: cleanFollowUps,
+          plottable_expression: plotExpr,
+          plot_title: plotTitle,
+          summary: cleanKeyPoints.length === 0 ? cleanBoardSummary || undefined : undefined,
+          x: targetX,
+          y: targetY,
+          w: 540,
+          h: 410,
+        }),
+        order_index: currentObjs.length,
+      };
+
+      const nextObjects: CanvasObject[] = [...currentObjs, newDoCard];
+      if (plotExpr) {
+        const plotCard = buildPlotCardFromExpression(
+          plotExpr,
+          plotTitle || `y = ${plotExpr}`,
+          targetX + 560,
+          targetY,
+          currentObjs.length + 1
+        );
+        if (plotCard) {
+          nextObjects.push(plotCard);
+        }
+      }
+
+      pushToHistory(nextObjects);
+      setSelectedObjectIds(new Set());
+    } catch (err: any) {
+      console.error('AI Do instruction failed:', err);
+      setAnalysisError(err?.message || 'AI Do action failed. Please check your connection.');
+      setTimeout(() => setAnalysisError(null), 5000);
+    } finally {
+      setIsRecognizing(false);
+    }
+  };
+
   const executeCroppedAnalysis = async (
     tool: AnalysisToolKind,
     cropBounds: { minX: number; minY: number; maxX: number; maxY: number }
@@ -1310,6 +1699,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       await handleRecognizeFormula(croppedObjs, cropBounds);
     } else if (tool === 'visualize') {
       await handleVisualize(croppedObjs, cropBounds);
+    } else if (tool === 'do') {
+      handleOpenDoPrompt(croppedObjs, cropBounds);
     } else {
       await handleWebSearch(croppedObjs, cropBounds);
     }
@@ -1322,70 +1713,32 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     if (!trimmed) return;
 
     try {
-      let candidateExpr = ocrMetadata?.plottable_expression || '';
-      if (!candidateExpr) {
-        const parts = trimmed.split("=");
-        const rhs = parts.length > 1 ? parts[parts.length - 1].trim() : trimmed;
-        const lhs = parts.length > 1 ? parts[0].trim().toLowerCase() : '';
-        if (lhs === 'y' || lhs === 'f(x)' || parts.length === 1) {
-          candidateExpr = rhs;
-        }
-      }
-
-      const mathExpr = candidateExpr
-        ? candidateExpr.replace(/(\d+)([a-zA-Z])/g, '$1*$2').replace(/\^/g, '^')
-        : '';
-
-      const series: number[] = [];
-      const labels: string[] = [];
-
-      if (mathExpr) {
-        for (let x = -8; x <= 8; x += 0.5) {
-          try {
-            const result = math.evaluate(mathExpr, { x });
-            if (typeof result === 'number' && Number.isFinite(result)) {
-              series.push(Number(result.toFixed(4)));
-              labels.push(x.toString());
-            }
-          } catch {
-            // Non-numeric expression (e.g. A = B or words) — do not force-plot y = x
-          }
-        }
-      }
-
-      if (series.length >= 2) {
-        const newGraphObj: CanvasObject = {
-          id: `obj-${crypto.randomUUID()}`,
-          type: 'formula',
-          geometry_json: JSON.stringify({
-            formula_text: trimmed,
-            chart_type: 'line',
-            labels,
-            series,
-            x: 150,
-            y: 80,
-            w: 520,
-            h: 360
-          }),
-          order_index: objects.length
-        };
+      const candidateExpr = ocrMetadata?.plottable_expression || trimmed;
+      const newGraphObj = buildPlotCardFromExpression(
+        candidateExpr,
+        trimmed,
+        150,
+        80,
+        objects.length
+      );
+      if (newGraphObj) {
         pushToHistory([...objects, newGraphObj]);
         setSelectedObjectIds(new Set());
         return;
       }
 
-      // Non-plottable equation (like A = B) or handwritten text/diagram: place clean OCR Note Card
+      // Non-plottable equation (like A = B) or handwritten text/diagram: place clean Smart Board Note Card
       const ocrNoteObj: CanvasObject = {
         id: `obj-${crypto.randomUUID()}`,
         type: 'formula',
         geometry_json: JSON.stringify({
           card_type: 'ocr_note',
-          title: trimmed,
+          title: sanitizeAiText(trimmed),
           content_type: ocrMetadata?.content_type || 'handwritten_text',
-          transcription: ocrMetadata?.transcription || trimmed,
+          transcription: sanitizeAiText(ocrMetadata?.transcription || trimmed),
           latex: ocrMetadata?.latex || null,
-          summary: ocrMetadata?.summary || `Recognized whiteboard content: "${trimmed}".`,
-          concepts: ocrMetadata?.concepts || [],
+          summary: sanitizeAiText(ocrMetadata?.summary) || `Recognized whiteboard content: "${sanitizeAiText(trimmed)}".`,
+          concepts: (ocrMetadata?.concepts || []).map((c: string) => sanitizeAiText(c)).filter(Boolean),
           x: 150,
           y: 80,
           w: 500,
@@ -1396,7 +1749,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       pushToHistory([...objects, ocrNoteObj]);
       setSelectedObjectIds(new Set());
     } catch (err) {
-      console.error("Error confirming OCR output:", err);
+      console.error("Error confirming formula output:", err);
     }
   };
 
@@ -1873,6 +2226,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
               onRecognize={() => handleRecognizeFormula()}
               onWebSearch={() => handleWebSearch()}
               onVisualize={() => handleVisualize()}
+              onDoInstruction={() => handleOpenDoPrompt()}
               onCropAnalyze={(tool) => {
                 setPendingCropTool(tool);
                 setCropStart(null);
@@ -1898,7 +2252,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                 ? 'Plot Math'
                 : pendingCropTool === 'visualize'
                   ? 'Visualize AI'
-                  : 'OCR & Web Search'}
+                  : pendingCropTool === 'do'
+                    ? 'Do (Custom AI)'
+                    : 'Web Search'}
             </strong>
           </span>
           <button
@@ -1930,19 +2286,34 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onWheel={(e) => {
+          if (e.ctrlKey) return;
+          if (Math.abs(e.deltaY) > 0) {
+            setClampedScrollY(scrollYRef.current + e.deltaY);
+          }
+        }}
         className="flex-1 w-full min-h-[400px] cursor-crosshair select-none bg-transparent"
         style={{ touchAction: 'none' }}
       >
-        {/* Snapping Grid background */}
+        {/* Snapping Grid background (scrolls with canvas) */}
         {snapToGrid && (
           <defs>
-            <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+            <pattern
+              id="grid"
+              width="20"
+              height="20"
+              patternUnits="userSpaceOnUse"
+              patternTransform={`translate(0, ${-scrollY})`}
+            >
               <path d="M 20 0 L 0 0 0 20" fill="none" stroke="var(--border-subtle)" strokeWidth="0.5" />
             </pattern>
           </defs>
         )}
         {snapToGrid && <rect width="100%" height="100%" fill="url(#grid)" />}
 
+        {/* Vertically Scrolled Whiteboard Content Layer */}
+        <g transform={`translate(0, ${-scrollY})`}>
         {/* Render Saved Elements */}
         {objects.map((obj) => {
           const style = obj.style_json ? JSON.parse(obj.style_json) : { color: '#38BDF8', width: 3 };
@@ -2183,7 +2554,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                       <div className="flex-1 w-full min-h-0 overflow-y-auto space-y-3 text-xs pr-1">
                         {geom.recognized_text && (
                           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--card-bg)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--accent-primary)]">
-                            <span>OCR:</span>
+                            <span>Board:</span>
                             <span className="font-bold text-[var(--text-primary)]">{geom.recognized_text}</span>
                           </div>
                         )}
@@ -2258,12 +2629,12 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                         <div className="flex items-center gap-2">
                           <GripHorizontal className="w-4 h-4 opacity-70 text-[var(--accent-primary)]" />
                           <span className="text-xs font-extrabold text-[var(--accent-primary)] tracking-wider uppercase">
-                            ✍️ HANDWRITING OCR
+                            {geom.content_type === 'ai_do' ? '✨ AI DO RESULT' : '✍️ SMART BOARD NOTE'}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
                           <span className="text-[10px] font-mono font-bold text-[var(--accent-primary)] bg-[var(--accent-primary-soft)] px-2 py-0.5 rounded-lg border border-[var(--border-subtle)]">
-                            {geom.content_type || 'recognized'}
+                            {geom.content_type === 'ai_do' ? 'custom prompt' : (geom.content_type || 'recognized')}
                           </span>
                           <button
                             onClick={(e) => {
@@ -2279,27 +2650,90 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                       </div>
 
                       <div className="flex-1 w-full min-h-0 overflow-y-auto space-y-2.5 text-xs pr-1">
-                        <h3 className="font-extrabold text-base text-[var(--text-primary)] font-mono">{geom.title}</h3>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className={`font-extrabold text-sm text-[var(--text-primary)] ${geom.content_type === 'ai_do' ? '' : 'font-mono text-base'}`}>
+                            {sanitizeAiText(geom.title)}
+                          </h3>
+                          {geom.board_summary && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-lg bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] font-semibold">
+                              📌 {sanitizeAiText(geom.board_summary)}
+                            </span>
+                          )}
+                        </div>
                         {geom.transcription && geom.transcription !== geom.title && (
-                          <p className="text-[var(--text-primary)] whitespace-pre-wrap leading-relaxed bg-[var(--card-bg)] p-2.5 rounded-xl border border-[var(--border-subtle)]">
-                            {geom.transcription}
-                          </p>
+                          <div className="text-[var(--text-primary)] whitespace-pre-wrap leading-relaxed bg-[var(--card-bg)] p-3 rounded-xl border border-[var(--border-subtle)] text-[12px]">
+                            {sanitizeAiText(geom.transcription)}
+                          </div>
                         )}
                         {geom.latex && (
                           <div className="text-[11px] font-mono text-[var(--accent-primary)] bg-[var(--accent-primary-soft)] px-2.5 py-1.5 rounded-lg">
                             LaTeX: {geom.latex}
                           </div>
                         )}
-                        {geom.summary && (
-                          <p className="text-[var(--text-secondary)] leading-relaxed">{geom.summary}</p>
+                        {Array.isArray(geom.key_points) && geom.key_points.length > 0 && (
+                          <div className="bg-[var(--card-bg)]/60 border border-[var(--border-subtle)] rounded-xl p-2.5 space-y-1">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--accent-primary)] block">
+                              Key Takeaways
+                            </span>
+                            <ul className="space-y-1 text-[11px] text-[var(--text-secondary)]">
+                              {geom.key_points.map((pt: string, idx: number) => (
+                                <li key={idx} className="flex items-start gap-1.5">
+                                  <span className="text-[var(--accent-primary)] font-bold shrink-0">•</span>
+                                  <span>{sanitizeAiText(pt)}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {geom.summary && !(Array.isArray(geom.key_points) && geom.key_points.length > 0) && (
+                          <p className="text-[var(--text-secondary)] leading-relaxed">{sanitizeAiText(geom.summary)}</p>
+                        )}
+                        {Array.isArray(geom.follow_up_suggestions) && geom.follow_up_suggestions.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {geom.follow_up_suggestions.map((suggestion: string, idx: number) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleRunDoInstruction(sanitizeAiText(suggestion), {});
+                                }}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                className="px-2 py-1 rounded-lg bg-[var(--input-bg)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)] text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition-all"
+                              >
+                                ↳ {sanitizeAiText(suggestion)}
+                              </button>
+                            ))}
+                          </div>
                         )}
                       </div>
 
                       <div className="flex items-center gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                        {geom.plottable_expression && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const plotCard = buildPlotCardFromExpression(
+                                geom.plottable_expression,
+                                geom.plot_title || `y = ${geom.plottable_expression}`,
+                                (geom.x || 120) + 560,
+                                geom.y || 70,
+                                objects.length
+                              );
+                              if (plotCard) {
+                                pushToHistory([...objects, plotCard]);
+                              }
+                            }}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            className="py-1.5 px-3 rounded-xl bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-bold text-xs hover:bg-emerald-500/25 cursor-pointer shrink-0"
+                          >
+                            📈 Plot Graph
+                          </button>
+                        )}
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            runVisualizeWithText(geom.transcription || geom.title);
+                            runVisualizeWithText(sanitizeAiText(geom.board_summary || geom.title));
                           }}
                           onPointerDown={(e) => e.stopPropagation()}
                           className="flex-1 py-1.5 px-3 rounded-xl bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] font-bold text-xs hover:opacity-90 cursor-pointer"
@@ -2309,7 +2743,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            runWebSearchWithText(geom.title);
+                            runWebSearchWithText(sanitizeAiText(geom.board_summary || geom.title));
                           }}
                           onPointerDown={(e) => e.stopPropagation()}
                           className="flex-1 py-1.5 px-3 rounded-xl bg-sky-500/15 text-sky-400 border border-sky-500/30 font-bold text-xs hover:bg-sky-500/25 cursor-pointer"
@@ -2716,7 +3150,149 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             strokeDasharray="6 4"
           />
         )}
+        </g>
       </svg>
+
+      {/* Interactive Vertical Canvas Scrollbar (drag thumb or click track to scroll up/down) */}
+      <div
+        ref={scrollbarTrackRef}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          const track = scrollbarTrackRef.current;
+          if (!track) return;
+          const rect = track.getBoundingClientRect();
+          const ratio = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+          setClampedScrollY(ratio * maxScrollY);
+        }}
+        className="absolute right-1.5 top-16 bottom-16 w-3 rounded-full bg-[var(--glass-bg)]/45 hover:bg-[var(--glass-bg)]/80 border border-[var(--border-subtle)]/60 z-20 flex flex-col cursor-pointer transition-colors"
+        title="Scroll canvas up/down (or use 2-finger gesture / mouse wheel)"
+      >
+        {(() => {
+          const thumbFraction = Math.max(0.14, Math.min(0.85, viewportHeight / Math.max(1, virtualCanvasHeight)));
+          const thumbTopPct = (scrollY / Math.max(1, maxScrollY)) * (1 - thumbFraction) * 100;
+          const thumbHeightPct = thumbFraction * 100;
+          return (
+            <div
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                const track = scrollbarTrackRef.current;
+                if (!track) return;
+                const startClientY = e.clientY;
+                const startScroll = scrollYRef.current;
+                const trackHeight = track.getBoundingClientRect().height;
+                const scrollableTrackPx = Math.max(1, trackHeight * (1 - thumbFraction));
+                const onMove = (ev: PointerEvent) => {
+                  const dy = ev.clientY - startClientY;
+                  const nextScroll = startScroll + (dy / scrollableTrackPx) * maxScrollY;
+                  setClampedScrollY(nextScroll);
+                };
+                const onUp = () => {
+                  window.removeEventListener('pointermove', onMove);
+                  window.removeEventListener('pointerup', onUp);
+                };
+                window.addEventListener('pointermove', onMove);
+                window.addEventListener('pointerup', onUp);
+              }}
+              style={{
+                top: `${thumbTopPct}%`,
+                height: `${thumbHeightPct}%`,
+              }}
+              className="absolute left-0.5 right-0.5 rounded-full bg-[var(--accent-primary)]/70 hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)] shadow-sm transition-colors cursor-grab active:cursor-grabbing"
+            />
+          );
+        })()}
+      </div>
+
+      {/* AI Do Custom English Instruction Prompt Modal */}
+      {doPromptState && (
+        <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm animate-fade-in">
+          <div className="w-full max-w-md bg-[var(--card-bg)] border border-[var(--border-subtle)] rounded-2xl shadow-2xl overflow-hidden glass-panel">
+            <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between bg-[var(--accent-primary-soft)]/30">
+              <div className="flex items-center gap-2">
+                <Wand2 size={16} className="text-[var(--accent-primary)]" />
+                <div>
+                  <h4 className="text-xs font-extrabold text-[var(--text-primary)]">
+                    Do — Custom AI Action
+                  </h4>
+                  <p className="text-[10px] text-[var(--text-secondary)]">
+                    {doPromptState.cropBounds
+                      ? 'Applying to selected area — type in English what AI should do'
+                      : 'Applying to whiteboard page — type in English what AI should do'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDoPromptState(null)}
+                className="p-1 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleRunDoInstruction(doInstructionInput);
+              }}
+              className="p-4 space-y-3"
+            >
+              <textarea
+                autoFocus
+                rows={3}
+                value={doInstructionInput}
+                onChange={(e) => setDoInstructionInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleRunDoInstruction(doInstructionInput);
+                  }
+                }}
+                placeholder="Type in English what AI should do (e.g. Plot a parabolic graph, Solve step by step, Explain simply, Check for mistakes)..."
+                className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] focus:border-[var(--accent-primary)] rounded-xl text-xs text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none resize-none"
+              />
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Solve step by step',
+                  'Explain simply',
+                  'Plot a parabolic graph',
+                  'Summarize into bullet notes',
+                  'Find & fix mistakes',
+                  'Create 2 practice questions',
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setDoInstructionInput(preset)}
+                    className="px-2 py-1 rounded-lg bg-[var(--input-bg)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)] text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition-all"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDoPromptState(null)}
+                  className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!doInstructionInput.trim()}
+                  className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[var(--accent-primary)] text-[var(--text-inverse)] text-xs font-bold shadow cursor-pointer disabled:opacity-40"
+                >
+                  <Send size={12} />
+                  <span>Run AI</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Confirm Math Modal */}
       <FormulaConfirmDialog

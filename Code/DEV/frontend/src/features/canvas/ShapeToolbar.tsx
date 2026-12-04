@@ -1,7 +1,7 @@
 import React, { useState, useRef } from 'react';
-import { PenTool, Eraser, Trash2, Undo2, Redo2, Grid, Move, BarChart2, Edit3, Shapes, Globe, Sparkles, ChevronDown, Upload, Crop } from 'lucide-react';
+import { PenTool, Eraser, Trash2, Undo2, Redo2, Grid, Move, BarChart2, Edit3, Shapes, Globe, Sparkles, ChevronDown, Upload, Crop, Wand2 } from 'lucide-react';
 
-export type AnalysisToolKind = 'plot' | 'visualize' | 'web_search';
+export type AnalysisToolKind = 'plot' | 'visualize' | 'web_search' | 'do';
 
 interface ShapeToolbarProps {
   activeTool: 'pen' | 'eraser' | 'lasso' | 'select';
@@ -22,6 +22,7 @@ interface ShapeToolbarProps {
   onRecognize: () => void;
   onWebSearch: () => void;
   onVisualize: () => void;
+  onDoInstruction?: () => void;
   onCropAnalyze?: (tool: AnalysisToolKind) => void;
   pendingCropTool?: AnalysisToolKind | null;
   onSaveCanvas: () => void;
@@ -65,6 +66,7 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
   onRecognize,
   onWebSearch,
   onVisualize,
+  onDoInstruction,
   onCropAnalyze,
   pendingCropTool,
   onSaveCanvas,
@@ -455,7 +457,7 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
                 {
                   id: 'plot' as const,
                   title: 'Plot Math',
-                  desc: 'OCR & curve plotting',
+                  desc: 'Equation & curve plotting',
                   icon: BarChart2,
                   onFullPage: onRecognize,
                 },
@@ -468,10 +470,17 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
                 },
                 {
                   id: 'web_search' as const,
-                  title: 'OCR & Web Search',
+                  title: 'Web Search',
                   desc: 'Grounded Tavily web search',
                   icon: Globe,
                   onFullPage: onWebSearch,
+                },
+                {
+                  id: 'do' as const,
+                  title: 'Do',
+                  desc: 'Type in English what AI should do',
+                  icon: Wand2,
+                  onFullPage: () => onDoInstruction?.(),
                 },
               ]).map((item) => {
                 const Icon = item.icon;

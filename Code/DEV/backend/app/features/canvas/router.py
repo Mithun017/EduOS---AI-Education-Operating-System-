@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import logging
 import math
 import re
@@ -8,7 +9,7 @@ import json
 import base64
 import urllib.parse
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete
@@ -336,8 +337,103 @@ def analyze_canvas_strokes(strokes_data: List[Dict[str, Any]]) -> Optional[str]:
 
     return None
 
+def _clean_plain_text(value: Any) -> str:
+    """Clean AI output for UI cards: unescape literals, remove markdown formatting (**/*/#/`), and preserve math operators."""
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    s = re.sub(r"```(?:json|latex|markdown|text)?\s*", "", s, flags=re.IGNORECASE)
+    s = s.replace("```", "")
+    if "\\n" in s or "\\t" in s or '\\"' in s or "\\'" in s:
+        s = (
+            s.replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\\t", "  ")
+            .replace('\\"', '"')
+            .replace("\\'", "'")
+        )
+    s = re.sub(r"(?m)^\s*[*-]\s+", "• ", s)
+    s = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", s)
+    s = re.sub(r"\*\*([^*]+?)\*\*", r"\1", s)
+    s = s.replace("**", "")
+    s = re.sub(r"__([^_\n]+?)__", r"\1", s)
+    s = re.sub(r"(?<!\S)\*([^*\n]+?)\*(?!\S)", r"\1", s)
+    s = re.sub(r"`([^`\n]+?)`", r"\1", s)
+    s = s.replace("`", "")
+    s = re.sub(r"(?m)(?:^\*+|\*+$)", "", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _decode_json_string_fragment(raw_fragment: str) -> str:
+    """Decode a captured JSON string body, tolerating truncation right after an escape."""
+    frag = raw_fragment
+    if frag.endswith("\\") and not frag.endswith("\\\\"):
+        frag = frag[:-1]
+    try:
+        return json.loads(f'"{frag}"')
+    except Exception:
+        return (
+            frag.replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\\t", "  ")
+            .replace('\\"', '"')
+            .replace("\\\\", "\\")
+        )
+
+
+def _extract_partial_json_object(cleaned: str) -> Optional[Dict[str, Any]]:
+    """Recover fields from truncated JSON objects so raw braces/keys never leak into the UI."""
+    if "{" not in cleaned or ":" not in cleaned:
+        return None
+    recovered: Dict[str, Any] = {}
+
+    for match in re.finditer(r'"([a-zA-Z0-9_]+)"\s*:\s*"((?:\\.|[^"\\])*)(?:"|$)', cleaned):
+        key = match.group(1)
+        if key not in recovered:
+            recovered[key] = _decode_json_string_fragment(match.group(2))
+
+    for match in re.finditer(r'"([a-zA-Z0-9_]+)"\s*:\s*\[([^\]]*)(?:\]|$)', cleaned):
+        key = match.group(1)
+        body = match.group(2)
+        obj_items = re.findall(r'\{[^{}]+\}', body)
+        if obj_items:
+            parsed_objs = []
+            for item_str in obj_items:
+                try:
+                    parsed_objs.append(json.loads(item_str))
+                except Exception:
+                    pass
+            if parsed_objs:
+                recovered[key] = parsed_objs
+                continue
+        str_items = [
+            _decode_json_string_fragment(m.group(1))
+            for m in re.finditer(r'"((?:\\.|[^"\\])*)"', body)
+        ]
+        if str_items:
+            recovered[key] = str_items
+
+    for match in re.finditer(r'"([a-zA-Z0-9_]+)"\s*:\s*(null|true|false|-?\d+(?:\.\d+)?)', cleaned):
+        key = match.group(1)
+        if key not in recovered:
+            raw_val = match.group(2)
+            if raw_val == "null":
+                recovered[key] = None
+            elif raw_val == "true":
+                recovered[key] = True
+            elif raw_val == "false":
+                recovered[key] = False
+            else:
+                recovered[key] = float(raw_val) if "." in raw_val else int(raw_val)
+
+    return recovered or None
+
+
 def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
-    """Extract and parse the first JSON object from model output, tolerating markdown fences."""
+    """Extract and parse the first JSON object from model output, tolerating markdown fences or truncation."""
     if not raw_text:
         return None
     cleaned = raw_text.strip()
@@ -356,8 +452,8 @@ def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
             if isinstance(parsed, dict):
                 return parsed
         except Exception:
-            return None
-    return None
+            pass
+    return _extract_partial_json_object(cleaned)
 
 
 def _summarize_stroke_context(strokes_data: List[Dict[str, Any]]) -> str:
@@ -438,12 +534,12 @@ async def _run_vision_ocr(
 
     req = AIRequest(
         messages=[AIMessage(role="user", content=user_content, image_base64=image_base64)],
-        system_prompt=system_prompt,
+        system_prompt=system_prompt + "\nWrite all string values as clean plain text without markdown asterisks (** or *).",
         temperature=0.0,
-        max_tokens=1500,
+        max_tokens=2000,
         institution_id=tenant_id,
         image_base64=image_base64,
-        disable_thinking=False
+        disable_thinking=True
     )
 
     result_text = ""
@@ -455,39 +551,34 @@ async def _run_vision_ocr(
             if chunk.provider_name:
                 provider_used = chunk.provider_name
     except Exception as e:
-        logger.warning(f"Error during OCR recognition: {e}")
+        logger.warning(f"Error during board vision analysis: {e}")
 
     parsed = _extract_json_object(result_text)
     if parsed and parsed.get("formula_text"):
-        primary = str(parsed.get("formula_text", "")).strip()
-        transcription = str(parsed.get("transcription") or primary).strip()
+        primary = _clean_plain_text(parsed.get("formula_text"))
+        transcription = _clean_plain_text(parsed.get("transcription") or primary)
         plottable = parsed.get("plottable_expression")
         if isinstance(plottable, str):
             plottable = plottable.strip() or None
         else:
             plottable = None
         concepts_raw = parsed.get("concepts")
-        concepts = [str(c).strip() for c in concepts_raw if str(c).strip()][:5] if isinstance(concepts_raw, list) else []
+        concepts = [_clean_plain_text(c) for c in concepts_raw if _clean_plain_text(c)][:5] if isinstance(concepts_raw, list) else []
         return RecognizeFormulaResponse(
             formula_text=primary,
             content_type=str(parsed.get("content_type") or "handwritten_text"),
             transcription=transcription,
-            latex=parsed.get("latex") if isinstance(parsed.get("latex"), str) else None,
+            latex=parsed.get("latex").strip() if isinstance(parsed.get("latex"), str) else None,
             plottable_expression=plottable,
-            summary=str(parsed.get("summary") or "").strip() or None,
+            summary=_clean_plain_text(parsed.get("summary")) or None,
             concepts=concepts,
             detected_language=str(parsed.get("detected_language") or "en"),
             provider_used=provider_used,
         )
 
-    cleaned_text = (
-        result_text.strip()
-        .replace("```latex", "")
-        .replace("```json", "")
-        .replace("```", "")
-        .strip('"')
-        .strip()
-    )
+    cleaned_text = _clean_plain_text(result_text).strip('"').strip()
+    if cleaned_text.startswith("{"):
+        cleaned_text = ""
 
     if not cleaned_text or cleaned_text.lower() in ["none", "null", "undefined", "scribble", "scribbles", "random scribble"]:
         cleaned_text = heuristic_result or "Handwritten Notes"
@@ -671,6 +762,7 @@ class CanvasVisualizeRequest(BaseModel):
 
 class CanvasGraphGenerateRequest(BaseModel):
     topic: str
+    details: Optional[str] = None
 
 @router.post("/web-search")
 async def canvas_web_search(
@@ -703,7 +795,7 @@ async def canvas_web_search(
             "summary": "The selected canvas strokes contain freehand scribble lines rather than structured search keywords.",
             "key_points": [
                 "Detected freehand line scribbles",
-                "Vision OCR verified no plain text query",
+                "Board inspection found no plain text query",
                 "Write words or math to trigger grounded web search"
             ],
             "sources": [{"title": "EduOS Interactive Whiteboard Guidance", "url": "https://eduos.ai"}]
@@ -714,15 +806,16 @@ async def canvas_web_search(
 
     ocr_context = ""
     if ocr_info:
-        ocr_context = f"Handwriting OCR transcription: '{ocr_info.transcription or ocr_info.formula_text}'. Type: {ocr_info.content_type}. Summary: {ocr_info.summary or ''}. "
+        ocr_context = f"Handwriting transcription: '{ocr_info.transcription or ocr_info.formula_text}'. Type: {ocr_info.content_type}. Summary: {ocr_info.summary or ''}. "
 
     prompt = f"{ocr_context}Summarize web research for topic '{query}'. Web Results: {json.dumps(results)}"
     req = AIRequest(
         messages=[AIMessage(role="user", content=prompt)],
-        system_prompt="You are an AI research assistant. Provide a structured research response with keys: 'title', 'summary', 'key_points' (list of 3 concise educational points), 'sources' (list of titles and URLs). Return ONLY raw valid JSON.",
+        system_prompt="You are an AI research assistant. Provide a structured research response with keys: 'title', 'summary', 'key_points' (list of 3 concise educational points), 'sources' (list of titles and URLs). Return ONLY raw valid JSON. Do NOT use markdown formatting like **, *, #, or backticks inside JSON strings.",
         temperature=0.2,
-        max_tokens=1024,
-        institution_id=tenant_id
+        max_tokens=1800,
+        institution_id=tenant_id,
+        disable_thinking=True
     )
     result_text = ""
     ws_provider = None
@@ -760,17 +853,22 @@ async def canvas_web_search(
         },
     )
 
-    data = _extract_json_object(result_text) or {
-        "title": f"Web Research: {query}",
-        "summary": ocr_info.summary if (ocr_info and ocr_info.summary) else f"Latest web research and educational insights for {query}.",
-        "key_points": [
+    data = _extract_json_object(result_text) or {}
+    data["title"] = _clean_plain_text(data.get("title")) or f"Web Research: {query}"
+    data["summary"] = _clean_plain_text(data.get("summary")) or (
+        _clean_plain_text(ocr_info.summary) if (ocr_info and ocr_info.summary) else f"Latest web research and educational insights for {query}."
+    )
+    kps = data.get("key_points")
+    data["key_points"] = (
+        [_clean_plain_text(pt) for pt in kps if _clean_plain_text(pt)][:4]
+        if isinstance(kps, list) and kps
+        else [
             f"Core mathematical & theoretical principles of {query}",
             "Academic applications & formal definitions",
             "Practical problem-solving & real-world examples"
-        ],
-        "sources": []
-    }
-    data["recognized_text"] = ocr_info.transcription if (ocr_info and ocr_info.transcription) else query
+        ]
+    )
+    data["recognized_text"] = _clean_plain_text(ocr_info.transcription if (ocr_info and ocr_info.transcription) else query)
 
     q_encoded = urllib.parse.quote(query)
     yt_search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query + ' tutorial explanation')}"
@@ -830,7 +928,7 @@ async def canvas_visualize_concept(
             "components": [
                 {"name": "Freehand Stroke", "role": "Raw vector stroke path"},
                 {"name": "Geometry Parser", "role": "Analyzed stroke curvature and bounds"},
-                {"name": "AI Vision OCR", "role": "Verified non-text scribble pattern"}
+                {"name": "Board Vision", "role": "Verified non-text scribble pattern"}
             ]
         }
 
@@ -848,7 +946,7 @@ async def canvas_visualize_concept(
         "- 'components': List of exactly 3 structural components specific to this concept, each with:\n"
         "    - 'name': Component or phase title\n"
         "    - 'role': 1 clear sentence explaining its purpose\n"
-        "Do NOT output markdown code blocks or backticks. Return raw valid JSON only."
+        "Do NOT output markdown code blocks, backticks, **bold**, or *asterisks*. Return clean plain text inside raw valid JSON only."
     )
 
     if payload.image_base64:
@@ -860,9 +958,10 @@ async def canvas_visualize_concept(
             messages=[AIMessage(role="user", content=prompt, image_base64=payload.image_base64)],
             system_prompt=system_prompt,
             temperature=0.2,
-            max_tokens=1500,
+            max_tokens=2000,
             institution_id=tenant_id,
             image_base64=payload.image_base64,
+            disable_thinking=True,
         )
     else:
         prompt = f"Analyze definition, practical intuition, and create a student-friendly visual breakdown card for: '{topic}'"
@@ -870,8 +969,9 @@ async def canvas_visualize_concept(
             messages=[AIMessage(role="user", content=prompt)],
             system_prompt=system_prompt,
             temperature=0.2,
-            max_tokens=1024,
-            institution_id=tenant_id
+            max_tokens=1600,
+            institution_id=tenant_id,
+            disable_thinking=True,
         )
 
     result_text = ""
@@ -910,20 +1010,29 @@ async def canvas_visualize_concept(
         },
     )
 
-    data = _extract_json_object(result_text)
-    if not data:
-        data = {
-            "recognized_text": topic,
-            "concept_title": topic,
-            "definition": f"Core educational concept analysis for '{topic}'.",
-            "real_world_analogy": f"Analogy: Think of {topic} like a structured system connecting starting inputs to meaningful results.",
-            "components": [
-                {"name": f"{topic} Foundations", "role": "Core starting principles and definitions"},
-                {"name": f"{topic} Mechanics", "role": "Primary operational workflow and interactions"},
-                {"name": f"{topic} Practical Impact", "role": "Real-world application and key takeaways"}
-            ]
-        }
-    return data
+    data = _extract_json_object(result_text) or {}
+    components_raw = data.get("components")
+    clean_components = []
+    if isinstance(components_raw, list):
+        for comp in components_raw:
+            if isinstance(comp, dict) and (comp.get("name") or comp.get("role")):
+                clean_components.append({
+                    "name": _clean_plain_text(comp.get("name") or "Component"),
+                    "role": _clean_plain_text(comp.get("role") or ""),
+                })
+    if not clean_components:
+        clean_components = [
+            {"name": f"{topic} Foundations", "role": "Core starting principles and definitions"},
+            {"name": f"{topic} Mechanics", "role": "Primary operational workflow and interactions"},
+            {"name": f"{topic} Practical Impact", "role": "Real-world application and key takeaways"},
+        ]
+    return {
+        "recognized_text": _clean_plain_text(data.get("recognized_text")) or topic,
+        "concept_title": _clean_plain_text(data.get("concept_title")) or topic,
+        "definition": _clean_plain_text(data.get("definition")) or f"Core educational concept analysis for '{topic}'.",
+        "real_world_analogy": _clean_plain_text(data.get("real_world_analogy")) or f"Analogy: Think of {topic} like a structured system connecting starting inputs to meaningful results.",
+        "components": clean_components[:3],
+    }
 
 @router.post("/knowledge-graph")
 async def generate_3d_knowledge_graph(
@@ -933,19 +1042,27 @@ async def generate_3d_knowledge_graph(
     db: AsyncSession = Depends(get_db),
 ):
     topic = payload.topic.strip()
+    if not topic:
+        raise HTTPException(status_code=400, detail="Subject or topic name is required")
+    details = (payload.details or "").strip()
     orchestrator = AIOrchestrator()
 
-    # 1. Query Tavily Search for real web research context on the exact topic
+    # 1. Query Tavily Search (non-blocking, bounded 4s timeout) for real web research context
     web_results = []
     try:
         tavily = IsolatedTavilyClient()
-        web_results = tavily.search_external_resources(topic, max_results=4)
+        search_q = f"{topic} {details}".strip() if details else topic
+        web_results = await asyncio.wait_for(
+            asyncio.to_thread(tavily.search_external_resources, search_q[:160], 4),
+            timeout=4.0,
+        )
     except Exception as e:
         logger.warning(f"Tavily web search notice for knowledge-graph: {e}")
 
     # 2. Instruct LLM to construct 100% topic-customized 3D nodes AND 5-phase sequential roadmap
+    details_clause = f"\nSubject Details / Syllabus Focus: {details}\n" if details else "\n"
     prompt = (
-        f"Generate a 3D knowledge graph and 5-phase milestone learning roadmap specifically tailored to topic '{topic}'.\n"
+        f"Generate a 3D knowledge graph and 5-phase milestone learning roadmap specifically tailored to subject/topic '{topic}'.{details_clause}"
         f"Web Research Context: {json.dumps(web_results)}\n\n"
         "Return ONLY raw valid JSON with keys:\n"
         "1. 'core_summary': High-level summary of '{topic}'.\n"
@@ -975,7 +1092,7 @@ async def generate_3d_knowledge_graph(
         messages=[AIMessage(role="user", content=prompt)],
         system_prompt="You are a 3D Knowledge Graph architect and curriculum planner. Do NOT use generic machine learning placeholders unless topic is Machine Learning. Return ONLY valid JSON.",
         temperature=0.3,
-        max_tokens=1500,
+        max_tokens=2800,
         institution_id=tenant_id
     )
 
@@ -1015,12 +1132,9 @@ async def generate_3d_knowledge_graph(
         },
     )
 
-    raw_json = None
-    try:
-        cleaned = result_text.strip().replace("```json", "").replace("```", "").strip()
-        raw_json = json.loads(cleaned)
-    except Exception as e:
-        logger.warning(f"Could not parse LLM JSON for knowledge graph: {e}")
+    raw_json = _extract_json_object(result_text)
+    if not raw_json:
+        logger.warning("Could not parse LLM JSON for knowledge graph; using structured topic fallback.")
 
     # Build 3D Nodes with Collision-Free Orbital Positioning Math
     nodes = []
@@ -1037,44 +1151,89 @@ async def generate_3d_knowledge_graph(
 
     branches = raw_json.get("branches", []) if raw_json else []
     if not branches:
-        branches = [
-            {
-                "name": f"{topic} Foundations",
-                "summary": f"Foundational principles and mathematical definitions of {topic}.",
-                "sub_nodes": [
-                    {"name": f"{topic} Core Principles", "summary": f"Fundamental axioms of {topic}.", "relation": "defines"},
-                    {"name": f"{topic} Conceptual Framework", "summary": f"Theoretical formulation of {topic}.", "relation": "models"}
-                ]
-            },
-            {
-                "name": f"{topic} Core Mechanics",
-                "summary": f"Primary mechanisms, algorithms, and operational workflows of {topic}.",
-                "sub_nodes": [
-                    {"name": f"{topic} Structural Operations", "summary": f"Primary execution steps in {topic}.", "relation": "executes"},
-                    {"name": f"{topic} Transformations", "summary": f"State transformations and mappings in {topic}.", "relation": "transforms"}
-                ]
-            },
-            {
-                "name": f"{topic} Advanced Methodologies",
-                "summary": f"Advanced techniques and optimization strategies for {topic}.",
-                "sub_nodes": [
-                    {"name": f"{topic} Optimization Models", "summary": f"Performance and efficiency tuning for {topic}.", "relation": "optimizes"},
-                    {"name": f"{topic} Analytical Formulations", "summary": f"Rigorous proof and analysis in {topic}.", "relation": "analyzes"}
-                ]
-            },
-            {
-                "name": f"{topic} Real-World Applications",
-                "summary": f"Practical deployment, tools, and industry applications of {topic}.",
-                "sub_nodes": [
-                    {"name": f"{topic} System Integration", "summary": f"Integrating {topic} into live systems.", "relation": "deploys"},
-                    {"name": f"{topic} Case Studies", "summary": f"Benchmark applications and empirical results of {topic}.", "relation": "evaluates"}
-                ]
-            }
-        ]
+        lower_topic = topic.lower()
+        if any(k in lower_topic for k in ("artificial intelligence", "deep learning", "machine learning", "neural")):
+            branches = [
+                {
+                    "name": "Supervised & Unsupervised ML",
+                    "summary": "Core learning paradigms using labeled and unlabeled datasets.",
+                    "sub_nodes": [
+                        {"name": "Regression & Classification", "summary": "Predictive modeling over continuous and discrete targets.", "relation": "models", "type": "math"},
+                        {"name": "Clustering & PCA", "summary": "Discovering latent structure and dimensionality reduction.", "relation": "groups", "type": "component"},
+                    ],
+                },
+                {
+                    "name": "Neural Network Foundations",
+                    "summary": "Perceptrons, multilayer networks, and non-linear activations.",
+                    "sub_nodes": [
+                        {"name": "Activation Functions (ReLU/GELU)", "summary": "Introducing non-linearity for expressive representations.", "relation": "activates", "type": "math"},
+                        {"name": "Backpropagation & Chain Rule", "summary": "Efficiently propagating error gradients across layers.", "relation": "derives", "type": "math"},
+                    ],
+                },
+                {
+                    "name": "Deep Architectures",
+                    "summary": "Specialized network topologies for vision, sequences, and language.",
+                    "sub_nodes": [
+                        {"name": "Convolutional Nets (CNNs)", "summary": "Spatial feature extraction with shared filter kernels.", "relation": "extracts", "type": "component"},
+                        {"name": "Transformers & Attention", "summary": "Self-attention mechanisms for long-range context modeling.", "relation": "attends", "type": "component"},
+                    ],
+                },
+                {
+                    "name": "Optimization & Generalization",
+                    "summary": "Training stability, loss landscapes, and preventing overfitting.",
+                    "sub_nodes": [
+                        {"name": "Adam & SGD Optimizers", "summary": "Iterative parameter updates along gradient estimates.", "relation": "optimizes", "type": "math"},
+                        {"name": "Dropout & Regularization", "summary": "Constraining capacity to generalize to unseen data.", "relation": "regularizes", "type": "component"},
+                    ],
+                },
+                {
+                    "name": "Evaluation & Deployment",
+                    "summary": "Measuring model quality and serving inference in production.",
+                    "sub_nodes": [
+                        {"name": "Precision, Recall & F1", "summary": "Quantitative metrics for model validation.", "relation": "evaluates", "type": "application"},
+                        {"name": "Inference & Model Serving", "summary": "Deploying quantized/accelerated models at scale.", "relation": "deploys", "type": "application"},
+                    ],
+                },
+            ]
+        else:
+            branches = [
+                {
+                    "name": "Core Foundations",
+                    "summary": f"Foundational principles and definitions of {topic}.",
+                    "sub_nodes": [
+                        {"name": "Key Definitions & Axioms", "summary": f"Essential terminology and axioms in {topic}.", "relation": "defines", "type": "math"},
+                        {"name": "Theoretical Model", "summary": f"Conceptual framework underlying {topic}.", "relation": "models", "type": "math"},
+                    ],
+                },
+                {
+                    "name": "Core Mechanics",
+                    "summary": f"Primary mechanisms, workflows, and processes in {topic}.",
+                    "sub_nodes": [
+                        {"name": "Step-by-Step Workflow", "summary": f"How core operations execute in {topic}.", "relation": "executes", "type": "component"},
+                        {"name": "Key Relationships", "summary": f"How inputs transform into outputs in {topic}.", "relation": "transforms", "type": "component"},
+                    ],
+                },
+                {
+                    "name": "Analysis & Optimization",
+                    "summary": f"Methods for analyzing, tuning, and verifying {topic}.",
+                    "sub_nodes": [
+                        {"name": "Performance Trade-offs", "summary": f"Complexity, accuracy, and efficiency factors in {topic}.", "relation": "optimizes", "type": "math"},
+                        {"name": "Edge Cases & Limits", "summary": f"Boundary conditions and common pitfalls in {topic}.", "relation": "validates", "type": "component"},
+                    ],
+                },
+                {
+                    "name": "Real-World Applications",
+                    "summary": f"Practical deployment and case studies of {topic}.",
+                    "sub_nodes": [
+                        {"name": "Industry Use Cases", "summary": f"Where {topic} is applied in practice.", "relation": "applies", "type": "application"},
+                        {"name": "Worked Case Study", "summary": f"End-to-end classroom example of {topic}.", "relation": "demonstrates", "type": "application"},
+                    ],
+                },
+            ]
 
     import math as math_module
-    radius1 = 360
-    sub_offset = 220
+    radius1 = 230
+    sub_offset = 140
     num_branches = min(len(branches), 5)
 
     for b_idx in range(num_branches):
@@ -1111,7 +1270,7 @@ async def generate_3d_knowledge_graph(
             nodes.append({
                 "id": s_id,
                 "label": sn.get("name", f"Sub-node {s_idx + 1}"),
-                "type": "math" if s_idx % 2 == 0 else "component",
+                "type": sn.get("type") or ("math" if s_idx % 2 == 0 else "component"),
                 "summary": sn.get("summary", ""),
                 "x": sx,
                 "y": sy,
@@ -1266,6 +1425,8 @@ class CanvasAskResponse(BaseModel):
     board_summary: Optional[str] = None
     key_points: List[str] = []
     follow_up_suggestions: List[str] = []
+    plottable_expression: Optional[str] = None
+    plot_title: Optional[str] = None
     analyzed_canvas: bool = False
     provider_used: Optional[str] = None
 
@@ -1320,13 +1481,16 @@ async def ask_about_canvas(
 
     system_prompt = (
         f"You are EduOS AI Assistant helping a {role_label}.\n"
-        "Inspect the provided whiteboard image (if attached) and board telemetry carefully to understand any equations, diagrams, handwriting, or notes on the canvas, and answer the user's question clearly and accurately.\n"
+        "Inspect the provided whiteboard image (if attached) and board telemetry carefully to understand any equations, diagrams, handwriting, or notes on the canvas, and answer or execute the user's instruction clearly and accurately.\n"
+        "FORMATTING RULES: Write every text field in clean, natural plain text. NEVER use markdown formatting like **, *, #, or backticks (`). Use numbered lists (1., 2., 3.) or clean Unicode math symbols (like x², y², √x, π, ×, ÷) instead.\n"
         "Return ONLY a valid JSON object (no markdown fences) with these exact keys:\n"
         "{\n"
-        '  "answer": "Clear, helpful, step-by-step explanation addressing the question in context of the board",\n'
-        '  "board_summary": "1 short sentence describing what is currently shown on the canvas (or null if canvas is empty)",\n'
-        '  "key_points": ["Up to 3 concise takeaway bullet points"],\n'
-        '  "follow_up_suggestions": ["Up to 3 short follow-up questions the user can tap next"]\n'
+        '  "answer": "Clear, well-structured, concise step-by-step response in plain text addressing the user instruction in context of the board",\n'
+        '  "board_summary": "1 short sentence describing what is currently on the whiteboard (or null if canvas is empty)",\n'
+        '  "key_points": ["Up to 3 concise takeaway points"],\n'
+        '  "follow_up_suggestions": ["Up to 3 short follow-up actions the user can tap next"],\n'
+        '  "plottable_expression": "ONLY if the user asks to plot/graph a curve/function, provide a valid right-hand-side math expression of y = f(x) in mathjs syntax using variable x (e.g. \'x^2\', \'sin(x)\', \'2*x + 1\'); otherwise null",\n'
+        '  "plot_title": "Short title for the plotted curve if plottable_expression is non-null (e.g. \'y = x² (Parabolic Graph)\'), otherwise null"\n'
         "}"
     )
 
@@ -1338,10 +1502,10 @@ async def ask_about_canvas(
         messages=[AIMessage(role="user", content=user_prompt, image_base64=payload.image_base64)],
         system_prompt=system_prompt,
         temperature=0.25,
-        max_tokens=1400,
+        max_tokens=2200,
         institution_id=tenant_id,
         image_base64=payload.image_base64,
-        disable_thinking=False,
+        disable_thinking=True,
     )
 
     raw_text = ""
@@ -1396,18 +1560,29 @@ async def ask_about_canvas(
 
     parsed = _extract_json_object(raw_text)
     if parsed and parsed.get("answer"):
+        clean_answer = _clean_plain_text(parsed["answer"])
+        # Trim an incomplete open parenthesis fragment if the LLM hit a hard token boundary
+        if raw_text.count('"') % 2 == 1:
+            clean_answer = re.sub(r"\s*\([^)]*$", "", clean_answer).strip()
         kps = parsed.get("key_points")
         fups = parsed.get("follow_up_suggestions")
+        raw_expr = parsed.get("plottable_expression")
+        plottable_expr = str(raw_expr).strip() if isinstance(raw_expr, str) and str(raw_expr).strip().lower() not in ("", "null", "none") else None
+        raw_plot_title = parsed.get("plot_title")
+        plot_title = _clean_plain_text(raw_plot_title) if isinstance(raw_plot_title, str) and str(raw_plot_title).strip().lower() not in ("", "null", "none") else None
         return CanvasAskResponse(
-            answer=str(parsed["answer"]).strip(),
-            board_summary=str(parsed.get("board_summary")).strip() if parsed.get("board_summary") else None,
-            key_points=[str(x).strip() for x in kps if str(x).strip()][:4] if isinstance(kps, list) else [],
-            follow_up_suggestions=[str(x).strip() for x in fups if str(x).strip()][:3] if isinstance(fups, list) else [],
+            answer=clean_answer,
+            board_summary=_clean_plain_text(parsed.get("board_summary")) or None,
+            key_points=[_clean_plain_text(x) for x in kps if _clean_plain_text(x)][:4] if isinstance(kps, list) else [],
+            follow_up_suggestions=[_clean_plain_text(x) for x in fups if _clean_plain_text(x)][:3] if isinstance(fups, list) else [],
+            plottable_expression=plottable_expr,
+            plot_title=plot_title,
             analyzed_canvas=has_canvas,
             provider_used=provider_used,
         )
 
-    cleaned = raw_text.strip().replace("```json", "").replace("```", "").strip()
+    cleaned = _clean_plain_text(raw_text)
+    cleaned = re.sub(r'^\{\s*(?:"answer"\s*:\s*"?)?', "", cleaned).rstrip("}").strip()
     if not cleaned:
         cleaned = "I inspected the current topic and canvas. Please share a bit more detail or draw/write on the board so I can walk through it step by step."
     return CanvasAskResponse(
@@ -1415,6 +1590,8 @@ async def ask_about_canvas(
         board_summary="Canvas context analyzed" if has_canvas else None,
         key_points=[],
         follow_up_suggestions=["Explain step by step", "Give a simple example", "Practice question"],
+        plottable_expression=None,
+        plot_title=None,
         analyzed_canvas=has_canvas,
         provider_used=provider_used,
     )
@@ -1462,3 +1639,274 @@ async def record_canvas_heartbeat(
         },
     )
     return {"status": "recorded"}
+
+
+class TeacherResourceRequest(BaseModel):
+    topic: str
+    details: Optional[str] = None
+    audience: Optional[str] = "Undergraduate / High School Class"
+    duration_minutes: int = Field(default=50, ge=10, le=180)
+
+
+class PptSlideSchema(BaseModel):
+    title: str
+    bullets: List[str] = []
+    speaker_notes: Optional[str] = None
+
+
+class GeneratePptRequest(BaseModel):
+    topic: str
+    details: Optional[str] = None
+    subtitle: Optional[str] = None
+    slide_count: int = Field(default=6, ge=3, le=12)
+    slides: Optional[List[PptSlideSchema]] = None
+
+
+class FetchImagesRequest(BaseModel):
+    query: str
+    details: Optional[str] = None
+    max_results: int = Field(default=6, ge=1, le=10)
+
+
+@router.post("/teacher-resources")
+async def generate_teacher_resources(
+    payload: TeacherResourceRequest,
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+    db: AsyncSession = Depends(get_db),
+):
+    """Generate structured lecture notes, worked examples, board summary & quiz questions for teachers."""
+    topic = payload.topic.strip()
+    if not topic:
+        raise HTTPException(status_code=400, detail="Topic is required")
+    details = (payload.details or "").strip()
+
+    orchestrator = AIOrchestrator()
+    details_clause = f"\nFocus / Syllabus Details: {details}\n" if details else "\n"
+    prompt = (
+        f"Prepare ready-to-teach classroom material for a {payload.duration_minutes}-minute lecture on '{topic}' "
+        f"(audience: {payload.audience}).{details_clause}"
+        "Return ONLY raw valid JSON with exactly these keys:\n"
+        "- 'title': Clear lecture title\n"
+        "- 'overview': 2-3 sentence teacher introduction\n"
+        "- 'learning_objectives': Array of 3-4 concise measurable objectives\n"
+        "- 'key_concepts': Array of 3-5 objects, each with 'term' and 'explanation'\n"
+        "- 'worked_example': Object with 'problem' and 'solution_steps' (array of 3-4 clear steps)\n"
+        "- 'board_summary': Array of 4-5 concise bullet points ideal to put on a whiteboard\n"
+        "- 'quiz_questions': Array of 3 objects, each with 'question' and 'answer'\n"
+    )
+
+    started = time.time()
+    result_text = ""
+    provider_used = None
+    pt, ct, lat = 0, 0, 0
+    async for chunk in orchestrator.generate_stream(
+        AIRequest(
+            messages=[AIMessage(role="user", content=prompt)],
+            system_prompt="You are an expert curriculum designer helping teachers prepare structured classroom lessons. Return ONLY raw valid JSON.",
+            institution_id=tenant_id,
+            temperature=0.35,
+            max_tokens=1600,
+        )
+    ):
+        result_text += chunk.text
+        if chunk.provider_name:
+            provider_used = chunk.provider_name
+        if chunk.prompt_tokens:
+            pt = max(pt, chunk.prompt_tokens)
+        if chunk.completion_tokens:
+            ct = max(ct, chunk.completion_tokens)
+        if chunk.latency_ms:
+            lat = chunk.latency_ms
+
+    teacher_email = _resolve_telemetry_teacher_email(token_payload)
+    await record_telemetry_event(
+        institution_id=tenant_id,
+        category="ai_canvas",
+        action="teacher_resources",
+        session=db,
+        user_id=(token_payload or {}).get("sub"),
+        user_name=(token_payload or {}).get("room_number") or (token_payload or {}).get("full_name"),
+        user_role=(token_payload or {}).get("role"),
+        provider_used=provider_used or "nvidia_nim",
+        prompt_tokens=pt or estimate_tokens(prompt),
+        completion_tokens=ct or estimate_tokens(result_text),
+        latency_ms=lat or max(1, int((time.time() - started) * 1000)),
+        metadata={
+            "topic": topic[:80],
+            **({"room_number": (token_payload or {}).get("room_number")} if (token_payload or {}).get("room_number") else {}),
+            **({"teacher_email": teacher_email} if teacher_email else {}),
+        },
+    )
+
+    data = _extract_json_object(result_text) or {
+        "title": f"Lecture Notes: {topic}",
+        "overview": f"Structured {payload.duration_minutes}-minute classroom teaching guide covering core theory, examples, and active recall for {topic}.",
+        "learning_objectives": [
+            f"Define the core principles and motivation behind {topic}.",
+            f"Walk through a step-by-step classroom example of {topic}.",
+            f"Apply {topic} concepts to solve real-world problems.",
+        ],
+        "key_concepts": [
+            {"term": f"{topic} Foundations", "explanation": f"Core definitions, notation, and building blocks of {topic}."},
+            {"term": "Mechanism & Workflow", "explanation": f"How components interact step-by-step inside {topic}."},
+            {"term": "Practical Applications", "explanation": f"Where {topic} is used in industry and research."},
+        ],
+        "worked_example": {
+            "problem": f"Demonstrate a foundational classroom problem illustrating {topic}.",
+            "solution_steps": [
+                "Identify the given parameters and assumptions.",
+                f"Apply the primary {topic} principle or formula.",
+                "Verify the final result and interpret its meaning.",
+            ],
+        },
+        "board_summary": [
+            f"{topic}: Core definition & purpose",
+            "Key components & workflow",
+            "Worked classroom example",
+            "Common pitfalls & takeaways",
+        ],
+        "quiz_questions": [
+            {"question": f"What problem does {topic} solve?", "answer": f"It provides a structured framework for modeling and solving problems in {topic}."},
+            {"question": f"Name two key components of {topic}.", "answer": "Core representation/inputs and the transformation/evaluation mechanism."},
+            {"question": f"Give one real-world application of {topic}.", "answer": f"Used in modern engineering and applied systems involving {topic}."},
+        ],
+    }
+    data["provider_used"] = provider_used
+    return data
+
+
+@router.post("/ppt-outline")
+async def generate_ppt_outline(
+    payload: GeneratePptRequest,
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+    db: AsyncSession = Depends(get_db),
+):
+    """Generate an editable multi-slide presentation outline for a classroom topic."""
+    topic = payload.topic.strip()
+    if not topic:
+        raise HTTPException(status_code=400, detail="Topic is required")
+    details = (payload.details or "").strip()
+
+    orchestrator = AIOrchestrator()
+    details_clause = f"\nFocus / Syllabus Details: {details}\n" if details else "\n"
+    prompt = (
+        f"Create a {payload.slide_count}-slide classroom teaching presentation outline on '{topic}'.{details_clause}"
+        "Return ONLY raw valid JSON with:\n"
+        "- 'title': Deck title\n"
+        "- 'subtitle': Short subtitle (e.g. 'Classroom Lecture Deck')\n"
+        f"- 'slides': Array of {payload.slide_count} objects, each with 'title', 'bullets' (3-5 concise points), and 'speaker_notes' (1-2 sentences for the teacher).\n"
+    )
+
+    started = time.time()
+    result_text = ""
+    provider_used = None
+    pt, ct, lat = 0, 0, 0
+    async for chunk in orchestrator.generate_stream(
+        AIRequest(
+            messages=[AIMessage(role="user", content=prompt)],
+            system_prompt="You are an expert educator creating clean, scannable presentation slides. Return ONLY raw valid JSON.",
+            institution_id=tenant_id,
+            temperature=0.35,
+            max_tokens=1500,
+        )
+    ):
+        result_text += chunk.text
+        if chunk.provider_name:
+            provider_used = chunk.provider_name
+        if chunk.prompt_tokens:
+            pt = max(pt, chunk.prompt_tokens)
+        if chunk.completion_tokens:
+            ct = max(ct, chunk.completion_tokens)
+        if chunk.latency_ms:
+            lat = chunk.latency_ms
+
+    teacher_email = _resolve_telemetry_teacher_email(token_payload)
+    await record_telemetry_event(
+        institution_id=tenant_id,
+        category="ai_canvas",
+        action="ppt_outline",
+        session=db,
+        user_id=(token_payload or {}).get("sub"),
+        user_name=(token_payload or {}).get("room_number") or (token_payload or {}).get("full_name"),
+        user_role=(token_payload or {}).get("role"),
+        provider_used=provider_used or "nvidia_nim",
+        prompt_tokens=pt or estimate_tokens(prompt),
+        completion_tokens=ct or estimate_tokens(result_text),
+        latency_ms=lat or max(1, int((time.time() - started) * 1000)),
+        metadata={
+            "topic": topic[:80],
+            **({"room_number": (token_payload or {}).get("room_number")} if (token_payload or {}).get("room_number") else {}),
+            **({"teacher_email": teacher_email} if teacher_email else {}),
+        },
+    )
+
+    parsed = _extract_json_object(result_text)
+    if not parsed or not isinstance(parsed.get("slides"), list) or not parsed["slides"]:
+        parsed = {
+            "title": topic,
+            "subtitle": payload.subtitle or "EduOS Classroom Lecture Deck",
+            "slides": [
+                {"title": f"Introduction to {topic}", "bullets": [f"What is {topic}?", "Why it matters today", "Lecture roadmap"], "speaker_notes": f"Introduce {topic} with a quick motivating question."},
+                {"title": "Learning Objectives", "bullets": ["Understand core principles", "Analyze key components", "Solve a practical example"], "speaker_notes": "Set clear expectations for the class."},
+                {"title": "Core Architecture & Mechanics", "bullets": ["Primary building blocks", "Step-by-step data or concept flow", "Key relationships"], "speaker_notes": "Walk through the diagram on the whiteboard."},
+                {"title": "Worked Classroom Example", "bullets": ["Problem statement", "Step-by-step derivation", "Result interpretation"], "speaker_notes": "Ask students to predict the next step before revealing."},
+                {"title": "Real-World Applications", "bullets": ["Industry use cases", "Strengths and limitations", "Current trends"], "speaker_notes": "Connect theory to practical systems."},
+                {"title": "Summary & Quick Quiz", "bullets": ["Key takeaways", "Practice check-in question", "Next lecture preview"], "speaker_notes": "Wrap up and open the floor for Q&A."},
+            ][: payload.slide_count],
+        }
+    parsed["provider_used"] = provider_used
+    return parsed
+
+
+@router.post("/generate-ppt")
+async def download_generated_ppt(
+    payload: GeneratePptRequest,
+):
+    """Build and stream a downloadable .pptx PowerPoint deck from provided or default slides."""
+    from app.features.canvas.pptx_builder import build_pptx_bytes
+
+    topic = payload.topic.strip() or "EduOS Lecture"
+    slides_dicts = [
+        {"title": s.title, "bullets": s.bullets, "speaker_notes": s.speaker_notes}
+        for s in (payload.slides or [])
+    ]
+    if not slides_dicts:
+        slides_dicts = [
+            {"title": f"Introduction to {topic}", "bullets": [f"Overview of {topic}", "Learning objectives", "Key concepts"]},
+            {"title": "Core Concepts", "bullets": ["Fundamental principles", "Worked example", "Summary & takeaways"]},
+        ]
+
+    pptx_bytes = build_pptx_bytes(
+        deck_title=topic,
+        subtitle=payload.subtitle or "EduOS — Teacher Resource Studio",
+        slides=slides_dicts,
+    )
+    safe_filename = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic).strip("_")[:50] or "EduOS_Lecture"
+    return Response(
+        content=pptx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        headers={"Content-Disposition": f'attachment; filename="{safe_filename}.pptx"'},
+    )
+
+
+@router.post("/fetch-images")
+async def fetch_topic_images_and_refs(
+    payload: FetchImagesRequest,
+    tenant_id: str = Depends(require_tenant_context),
+):
+    """Fetch topic images and educational references via Tavily for classroom slides and whiteboard."""
+    query = payload.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query is required")
+    details = (payload.details or "").strip()
+    search_q = f"{query} {details}".strip()[:160] if details else query
+
+    tavily = IsolatedTavilyClient()
+    result = await asyncio.to_thread(tavily.search_images_and_resources, search_q, payload.max_results)
+    return {
+        "query": query,
+        "images": result.get("images", []),
+        "resources": result.get("resources", []),
+    }

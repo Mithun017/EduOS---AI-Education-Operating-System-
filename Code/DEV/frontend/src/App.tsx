@@ -169,8 +169,11 @@ function App() {
             ? Date.parse(refreshed.active_teacher_expires_at)
             : undefined,
         });
-      } catch {
-        // Ignore transient network failures so the active session is never interrupted
+      } catch (err: any) {
+        if (!cancelled && err?.status === 401) {
+          // Clear stale/expired JWT (e.g. old 30-min tokens from before 365-day update)
+          setUser(null);
+        }
       }
     };
 

@@ -773,7 +773,8 @@ export const plotFormula = async (
 
 export const fetch3DKnowledgeGraph = async (
   token: string,
-  topic: string
+  topic: string,
+  details?: string
 ) => {
   const response = await fetch(`${API_BASE_URL}/api/v1/canvas/knowledge-graph`, {
     method: "POST",
@@ -781,10 +782,121 @@ export const fetch3DKnowledgeGraph = async (
       "Content-Type": "application/json",
       "Authorization": `Bearer ${token}`
     },
-    body: JSON.stringify({ topic })
+    body: JSON.stringify({ topic, ...(details ? { details } : {}) })
   });
   if (!response.ok) {
     throw new Error("Failed to generate 3D knowledge graph");
+  }
+  return response.json();
+};
+
+export interface TeacherResourcesResponse {
+  title: string;
+  overview: string;
+  learning_objectives: string[];
+  key_concepts: Array<{ term: string; explanation: string }>;
+  worked_example: { problem: string; solution_steps: string[] };
+  board_summary: string[];
+  quiz_questions: Array<{ question: string; answer: string }>;
+  provider_used?: string | null;
+}
+
+export interface PptSlideItem {
+  title: string;
+  bullets: string[];
+  speaker_notes?: string;
+}
+
+export interface PptOutlineResponse {
+  title: string;
+  subtitle?: string;
+  slides: PptSlideItem[];
+  provider_used?: string | null;
+}
+
+export interface FetchedImagesResponse {
+  query: string;
+  images: Array<{ url: string; description: string }>;
+  resources: Array<{ title: string; url: string; snippet: string }>;
+}
+
+export const generateTeacherResources = async (
+  token: string,
+  topic: string,
+  audience = "Undergraduate / High School Class",
+  durationMinutes = 50,
+  details?: string
+): Promise<TeacherResourcesResponse> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/teacher-resources`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ topic, audience, duration_minutes: durationMinutes, ...(details ? { details } : {}) }),
+  });
+  if (!response.ok) {
+    throw new Error("Failed to generate teaching content");
+  }
+  return response.json();
+};
+
+export const generatePptOutline = async (
+  token: string,
+  topic: string,
+  slideCount = 6,
+  details?: string
+): Promise<PptOutlineResponse> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/ppt-outline`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ topic, slide_count: slideCount, ...(details ? { details } : {}) }),
+  });
+  if (!response.ok) {
+    throw new Error("Failed to generate PPT outline");
+  }
+  return response.json();
+};
+
+export const downloadTeacherPptx = async (
+  token: string,
+  topic: string,
+  subtitle: string,
+  slides: PptSlideItem[]
+): Promise<Blob> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/generate-ppt`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ topic, subtitle, slides }),
+  });
+  if (!response.ok) {
+    throw new Error("Failed to build PowerPoint file");
+  }
+  return response.blob();
+};
+
+export const fetchTopicImages = async (
+  token: string,
+  query: string,
+  maxResults = 6,
+  details?: string
+): Promise<FetchedImagesResponse> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/fetch-images`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ query, max_results: maxResults, ...(details ? { details } : {}) }),
+  });
+  if (!response.ok) {
+    throw new Error("Failed to fetch topic images");
   }
   return response.json();
 };
@@ -834,6 +946,8 @@ export interface CanvasAskResponse {
   board_summary?: string | null;
   key_points: string[];
   follow_up_suggestions: string[];
+  plottable_expression?: string | null;
+  plot_title?: string | null;
   analyzed_canvas: boolean;
   provider_used?: string | null;
 }

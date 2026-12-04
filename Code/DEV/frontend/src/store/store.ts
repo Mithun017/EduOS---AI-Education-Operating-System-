@@ -93,6 +93,7 @@ interface EduOSStore {
   roomWsSend: ((msg: any) => void) | null;
   teacherResponseMode: 'hybrid' | 'institution_grounded' | 'general';
   captureCanvasSnapshot: (() => Promise<CanvasSnapshot>) | null;
+  pendingBoardObject: any | null;
 
   setUser: (user: UserSession | null) => void;
   setSubjects: (subjects: AcademicSubject[]) => void;
@@ -118,6 +119,7 @@ interface EduOSStore {
   clearRoomChat: () => void;
   setRoomWsSend: (fn: ((msg: any) => void) | null) => void;
   setCaptureCanvasSnapshot: (fn: (() => Promise<CanvasSnapshot>) | null) => void;
+  queueBoardObject: (obj: any | null) => void;
 
   // Dynamic Management Actions
   addTeacher: (name: string, employeeId: string) => void;
@@ -176,6 +178,7 @@ export const useEduOSStore = create<EduOSStore>()(
       roomWsSend: null,
       teacherResponseMode: 'hybrid',
       captureCanvasSnapshot: null,
+      pendingBoardObject: null,
 
       setUser: (user) => set({ user }),
       saveCanvasToHistory: (objects: any[], title?: string) => {
@@ -237,6 +240,7 @@ export const useEduOSStore = create<EduOSStore>()(
       setRoomWsSend: (fn: ((msg: any) => void) | null) => set({ roomWsSend: fn }),
       setTeacherResponseMode: (teacherResponseMode) => set({ teacherResponseMode }),
       setCaptureCanvasSnapshot: (fn) => set({ captureCanvasSnapshot: fn }),
+      queueBoardObject: (obj) => set({ pendingBoardObject: obj }),
   setSubjects: (subjects) => {
     set({ subjects });
     if (subjects.length > 0) {
