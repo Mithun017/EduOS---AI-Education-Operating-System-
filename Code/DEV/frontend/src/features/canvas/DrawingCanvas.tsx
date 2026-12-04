@@ -11,7 +11,7 @@ import { SecondBrainGraphModal } from './SecondBrainGraphModal';
 import { DocumentCanvasModal } from './DocumentCanvasModal';
 import type { DocumentAnnotationData } from './DocumentCanvasModal';
 import { fetchCanvasSession, saveCanvasObjects, recognizeFormula, searchWebForSelection, visualizeConceptForSelection, askAboutCanvas, sendCanvasHeartbeat } from '../../lib/api';
-import type { CanvasObject, RecognizeFormulaResult } from '../../lib/api';
+import type { CanvasObject, RecognizeFormulaResult, CanvasDrawingElement } from '../../lib/api';
 import { ChartCard } from '../teacher-assistant/ResponseRenderers';
 
 interface Point {
@@ -126,6 +126,177 @@ const buildPlotCardFromExpression = (
   };
 };
 
+const scaleSvgPathD = (d: string, scale: number, ox: number, oy: number): string => {
+  const tokens = d.match(/[a-zA-Z]|-?\d*\.?\d+(?:e[-+]?\d+)?/gi);
+  if (!tokens) return d;
+  const out: string[] = [];
+  let cmd = '';
+  let pairIdx = 0;
+  let expectArcFlagCount = 0;
+
+  for (const tok of tokens) {
+    if (/^[a-zA-Z]$/.test(tok)) {
+      cmd = tok;
+      pairIdx = 0;
+      expectArcFlagCount = 0;
+      out.push(tok);
+      continue;
+    }
+    const num = Number(tok);
+    if (!Number.isFinite(num)) {
+      out.push(tok);
+      continue;
+    }
+    const isRel = cmd === cmd.toLowerCase();
+    const up = cmd.toUpperCase();
+    if (up === 'H') {
+      out.push((isRel ? num * scale : ox + num * scale).toFixed(1));
+    } else if (up === 'V') {
+      out.push((isRel ? num * scale : oy + num * scale).toFixed(1));
+    } else if (up === 'A') {
+      const mod = expectArcFlagCount % 7;
+      if (mod === 0 || mod === 1) {
+        out.push((num * scale).toFixed(1));
+      } else if (mod >= 2 && mod <= 4) {
+        out.push(String(num));
+      } else if (mod === 5) {
+        out.push((isRel ? num * scale : ox + num * scale).toFixed(1));
+      } else {
+        out.push((isRel ? num * scale : oy + num * scale).toFixed(1));
+      }
+      expectArcFlagCount += 1;
+    } else {
+      const isX = pairIdx % 2 === 0;
+      const val = isRel ? num * scale : (isX ? ox + num * scale : oy + num * scale);
+      out.push(val.toFixed(1));
+      pairIdx += 1;
+    }
+  }
+  return out.join(' ');
+};
+
+const convertDrawingElementsToCanvasObjects = (
+  elements: CanvasDrawingElement[],
+  targetBox: { x: number; y: number; w: number; h: number },
+  startOrderIndex: number,
+  drawColor: string
+): CanvasObject[] => {
+  if (!elements.length) return [];
+  const baseW = 600;
+  const baseH = 340;
+  const scale = Math.max(0.5, Math.min(1.65, Math.min(targetBox.w / baseW, targetBox.h / baseH)));
+  const ox = targetBox.x;
+  const oy = targetBox.y;
+
+  const built: CanvasObject[] = [];
+  elements.forEach((el, idx) => {
+    const color = el.color || drawColor;
+    const width = el.kind === 'logic_gate' ? 3 : 2.5;
+    const styleJson = JSON.stringify({ color, width, source: 'ai' });
+
+    if (el.kind === 'logic_gate') {
+      built.push({
+        id: `obj-${crypto.randomUUID()}`,
+        type: 'shape',
+        recognized_as: 'logic_gate',
+        geometry_json: JSON.stringify({
+          gate: (el.gate || el.label || 'AND').toUpperCase(),
+          x: Math.round(ox + (el.x ?? 110) * scale),
+          y: Math.round(oy + (el.y ?? 90) * scale),
+          w: Math.round((el.w ?? 150) * scale),
+          h: Math.round((el.h ?? 95) * scale),
+          inputs: el.inputs || ['A', 'B'],
+          output: el.output || 'C',
+          label: el.label || el.gate || 'AND',
+        }),
+        style_json: styleJson,
+        order_index: startOrderIndex + idx,
+      });
+    } else if (el.kind === 'rect') {
+      built.push({
+        id: `obj-${crypto.randomUUID()}`,
+        type: 'shape',
+        recognized_as: 'rectangle',
+        geometry_json: JSON.stringify({
+          x: Math.round(ox + (el.x ?? 60) * scale),
+          y: Math.round(oy + (el.y ?? 60) * scale),
+          w: Math.max(20, Math.round((el.w ?? 120) * scale)),
+          h: Math.max(20, Math.round((el.h ?? 80) * scale)),
+          label: el.label || undefined,
+        }),
+        style_json: styleJson,
+        order_index: startOrderIndex + idx,
+      });
+    } else if (el.kind === 'circle') {
+      built.push({
+        id: `obj-${crypto.randomUUID()}`,
+        type: 'shape',
+        recognized_as: 'circle',
+        geometry_json: JSON.stringify({
+          cx: Math.round(ox + (el.cx ?? 100) * scale),
+          cy: Math.round(oy + (el.cy ?? 100) * scale),
+          r: Math.max(3, Math.round((el.r ?? 24) * scale)),
+          label: el.label || undefined,
+        }),
+        style_json: styleJson,
+        order_index: startOrderIndex + idx,
+      });
+    } else if (el.kind === 'line' || el.kind === 'arrow') {
+      built.push({
+        id: `obj-${crypto.randomUUID()}`,
+        type: 'shape',
+        recognized_as: el.kind,
+        geometry_json: JSON.stringify({
+          x1: Math.round(ox + (el.x1 ?? 40) * scale),
+          y1: Math.round(oy + (el.y1 ?? 100) * scale),
+          x2: Math.round(ox + (el.x2 ?? 180) * scale),
+          y2: Math.round(oy + (el.y2 ?? 100) * scale),
+          dashed: Boolean(el.dashed),
+          label: el.label || undefined,
+        }),
+        style_json: styleJson,
+        order_index: startOrderIndex + idx,
+      });
+    } else if (el.kind === 'path' && el.d) {
+      built.push({
+        id: `obj-${crypto.randomUUID()}`,
+        type: 'shape',
+        recognized_as: 'path',
+        geometry_json: JSON.stringify({
+          d: scaleSvgPathD(el.d, scale, ox, oy),
+          x: Math.round(ox),
+          y: Math.round(oy),
+          w: Math.round(targetBox.w),
+          h: Math.round(targetBox.h),
+        }),
+        style_json: styleJson,
+        order_index: startOrderIndex + idx,
+      });
+    } else if (el.kind === 'text' && (el.text || el.label)) {
+      const fontSize = Math.max(11, Math.min(28, Math.round((el.fontSize ?? 15) * scale)));
+      const textVal = sanitizeAiText(el.text || el.label || '');
+      if (textVal) {
+        built.push({
+          id: `obj-${crypto.randomUUID()}`,
+          type: 'text',
+          geometry_json: JSON.stringify({
+            x: Math.round(ox + (el.x ?? 40) * scale),
+            y: Math.round(oy + (el.y ?? 40) * scale),
+            text: textVal,
+            fontSize,
+            align: el.align || 'left',
+            w: Math.max(80, textVal.length * fontSize * 0.6),
+            h: fontSize + 10,
+          }),
+          style_json: styleJson,
+          order_index: startOrderIndex + idx,
+        });
+      }
+    }
+  });
+  return built;
+};
+
 interface DrawingCanvasProps {
   conversationId?: string | null;
 }
@@ -204,10 +375,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     queueBoardObject(null);
   }, [pendingBoardObject]);
 
-  // Vertical Infinite Page Scroll, Auto-Scroll & 2-Finger Touch State
+  // Vertical Infinite Page Scroll, Responsive Horizontal Fit & 2-Finger Touch State
   const [scrollY, setScrollY] = useState<number>(0);
   const scrollYRef = useRef<number>(0);
   const [viewportHeight, setViewportHeight] = useState<number>(640);
+  const [viewportWidth, setViewportWidth] = useState<number>(1200);
   const scrollAnimRef = useRef<number | null>(null);
   const activeTouchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const isTwoFingerScrollingRef = useRef<boolean>(false);
@@ -217,50 +389,78 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   useEffect(() => {
     const svgEl = canvasRef.current;
     if (!svgEl) return;
-    const updateHeight = () => {
-      const h = svgEl.getBoundingClientRect().height;
-      if (h > 0) setViewportHeight(h);
+    const updateDimensions = () => {
+      const rect = svgEl.getBoundingClientRect();
+      if (rect.height > 0) setViewportHeight(rect.height);
+      if (rect.width > 0) setViewportWidth(rect.width);
     };
-    updateHeight();
+    updateDimensions();
     if (typeof ResizeObserver !== 'undefined') {
-      const observer = new ResizeObserver(updateHeight);
+      const observer = new ResizeObserver(updateDimensions);
       observer.observe(svgEl);
       return () => observer.disconnect();
     }
-    window.addEventListener('resize', updateHeight);
-    return () => window.removeEventListener('resize', updateHeight);
+    window.addEventListener('resize', updateDimensions);
+    return () => window.removeEventListener('resize', updateDimensions);
   }, []);
 
-  const maxContentY = useMemo(() => {
+  const contentBounds = useMemo(() => {
     let maxY = 0;
+    let maxX = 0;
     for (const obj of objects) {
       try {
         const g = JSON.parse(obj.geometry_json);
         if (obj.type === 'stroke' && Array.isArray(g)) {
           for (const p of g) {
             if (p && typeof p.y === 'number' && p.y > maxY) maxY = p.y;
+            if (p && typeof p.x === 'number' && p.x + 12 > maxX) maxX = p.x + 12;
           }
         } else if (obj.type === 'shape') {
           if (obj.recognized_as === 'circle' && typeof g.cy === 'number') {
             maxY = Math.max(maxY, g.cy + (g.r || 0));
+            maxX = Math.max(maxX, (g.cx || 0) + (g.r || 0) + (g.label ? 36 : 8));
+          } else if (obj.recognized_as === 'logic_gate' && typeof g.y === 'number') {
+            const gw = g.w || 150;
+            const outLead = Math.max(40, Math.round(gw * 0.3));
+            maxY = Math.max(maxY, g.y + (g.h || 0) + 16);
+            maxX = Math.max(maxX, (g.x || 0) + gw + outLead + 56);
           } else if (obj.recognized_as === 'rectangle' && typeof g.y === 'number') {
             maxY = Math.max(maxY, g.y + (g.h || 0));
+            maxX = Math.max(maxX, (g.x || 0) + (g.w || 0) + 16);
           } else if (typeof g.y1 === 'number' || typeof g.y2 === 'number') {
             maxY = Math.max(maxY, g.y1 || 0, g.y2 || 0);
+            maxX = Math.max(maxX, g.x1 || 0, g.x2 || 0);
+          } else if (obj.recognized_as === 'path' && typeof g.x === 'number') {
+            maxY = Math.max(maxY, (g.y || 0) + (g.h || 150));
+            maxX = Math.max(maxX, (g.x || 0) + (g.w || 200));
           }
-        } else if ((obj.type === 'formula' || obj.type === 'text') && typeof g.y === 'number') {
+        } else if (obj.type === 'text' && typeof g.y === 'number') {
+          maxY = Math.max(maxY, g.y + (g.h || 32));
+          maxX = Math.max(maxX, (g.x || 0) + (g.align === 'center' ? (g.w || 80) * 0.5 : (g.w || 120)) + 16);
+        } else if (obj.type === 'formula' && typeof g.y === 'number') {
           maxY = Math.max(maxY, g.y + (g.h || 380));
+          maxX = Math.max(maxX, (g.x || 0) + Math.min(Math.max(g.w || 540, 300), 680));
         }
       } catch {
         // ignore malformed object geometry
       }
     }
-    return maxY;
+    return { maxX, maxY };
   }, [objects]);
+
+  const canvasScale = useMemo(() => {
+    if (!viewportWidth || contentBounds.maxX <= viewportWidth - 20) return 1;
+    return Math.max(0.45, Math.min(1, (viewportWidth - 20) / contentBounds.maxX));
+  }, [viewportWidth, contentBounds.maxX]);
+
+  const canvasScaleRef = useRef<number>(1);
+  useEffect(() => {
+    canvasScaleRef.current = canvasScale;
+  }, [canvasScale]);
 
   const virtualCanvasHeight = Math.max(
     viewportHeight * 1.5,
-    maxContentY + viewportHeight * 0.6,
+    contentBounds.maxY * canvasScale + viewportHeight * 0.6,
     scrollY + viewportHeight
   );
   const maxScrollY = Math.max(1, Math.round(virtualCanvasHeight - viewportHeight));
@@ -302,10 +502,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   const handleCardDragStart = (e: React.PointerEvent, objId: string, currentX: number, currentY: number) => {
     e.stopPropagation();
     canvasRef.current?.setPointerCapture(e.pointerId);
+    const scale = canvasScaleRef.current || 1;
     setDraggingCardId(objId);
     setDragOffset({
-      x: e.clientX - currentX,
-      y: e.clientY - currentY
+      x: e.clientX / scale - currentX,
+      y: e.clientY / scale - currentY
     });
   };
 
@@ -326,6 +527,12 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   const [isGraphicalViewOpen, setIsGraphicalViewOpen] = useState(false);
   const [activeDocumentModal, setActiveDocumentModal] = useState<DocumentAnnotationData | null>(null);
   const [doPromptState, setDoPromptState] = useState<{
+    overrideObjs?: CanvasObject[];
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+    drawBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+  } | null>(null);
+  const [pendingDrawAreaForDo, setPendingDrawAreaForDo] = useState<{
+    promptText: string;
     overrideObjs?: CanvasObject[];
     cropBounds?: { minX: number; minY: number; maxX: number; maxY: number };
   } | null>(null);
@@ -698,7 +905,14 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       try {
         await saveCanvasObjects(user.token, sessionId, updatedObjects);
       } catch (err) {
-        console.error("Auto-save canvas objects failed:", err);
+        console.warn("Auto-save delayed (saved locally), retrying shortly:", err);
+        setTimeout(async () => {
+          try {
+            await saveCanvasObjects(user.token, sessionId, objectsRef.current || updatedObjects);
+          } catch {
+            // Persisted safely in localStorage; next edit will sync to backend
+          }
+        }, 2500);
       }
     }, 1000); // 1 second debounce
   };
@@ -865,12 +1079,13 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     return { recognized_as: null, geometry: rawPoints };
   };
 
-  // Pointer event coordinate translation (accounts for vertical scrollY)
+  // Pointer event coordinate translation (accounts for vertical scrollY & responsive canvasScale)
   const getCoordinatesFromEvent = (e: React.PointerEvent<SVGSVGElement>): Point => {
     if (!canvasRef.current) return { x: 0, y: 0 };
     const rect = canvasRef.current.getBoundingClientRect();
-    let x = e.clientX - rect.left;
-    let y = e.clientY - rect.top + scrollYRef.current;
+    const scale = canvasScaleRef.current || 1;
+    let x = (e.clientX - rect.left) / scale;
+    let y = (e.clientY - rect.top + scrollYRef.current) / scale;
 
     if (snapToGrid) {
       x = Math.round(x / 20) * 20;
@@ -905,7 +1120,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
     const coord = getCoordinatesFromEvent(e);
 
-    if (pendingCropTool) {
+    if (pendingCropTool || pendingDrawAreaForDo) {
       setCropStart(coord);
       setCropEnd(coord);
       return;
@@ -944,8 +1159,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     }
 
     if (draggingCardId) {
-      const newX = Math.max(10, e.clientX - dragOffset.x);
-      const newY = Math.max(10, e.clientY - dragOffset.y);
+      const scale = canvasScaleRef.current || 1;
+      const newX = Math.max(10, e.clientX / scale - dragOffset.x);
+      const newY = Math.max(10, e.clientY / scale - dragOffset.y);
 
       setObjects(prev => prev.map(o => {
         if (o.id === draggingCardId) {
@@ -962,7 +1178,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
     const coord = getCoordinatesFromEvent(e);
 
-    if (pendingCropTool && cropStart) {
+    if ((pendingCropTool || pendingDrawAreaForDo) && cropStart) {
       setCropEnd(coord);
       return;
     }
@@ -1051,6 +1267,35 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       pushToHistory(objects);
     }
 
+    if (pendingDrawAreaForDo && cropStart) {
+      const endPt = cropEnd || getCoordinatesFromEvent(e);
+      const minX = Math.min(cropStart.x, endPt.x);
+      const maxX = Math.max(cropStart.x, endPt.x);
+      const minY = Math.min(cropStart.y, endPt.y);
+      const maxY = Math.max(cropStart.y, endPt.y);
+      const savedDraft = pendingDrawAreaForDo;
+
+      setCropStart(null);
+      setCropEnd(null);
+      setPendingDrawAreaForDo(null);
+
+      if (maxX - minX >= 30 && maxY - minY >= 30) {
+        setDoInstructionInput(savedDraft.promptText);
+        setDoPromptState({
+          overrideObjs: savedDraft.overrideObjs,
+          cropBounds: savedDraft.cropBounds,
+          drawBounds: { minX, minY, maxX, maxY },
+        });
+      } else {
+        setDoInstructionInput(savedDraft.promptText);
+        setDoPromptState({
+          overrideObjs: savedDraft.overrideObjs,
+          cropBounds: savedDraft.cropBounds,
+        });
+      }
+      return;
+    }
+
     if (pendingCropTool && cropStart) {
       const endPt = cropEnd || getCoordinatesFromEvent(e);
       const minX = Math.min(cropStart.x, endPt.x);
@@ -1117,7 +1362,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         pushToHistory([...objects, newObj]);
 
         // Auto-scroll down ~half a page when writing reaches the bottom of the visible canvas
-        const strokeMaxY = currentPoints.reduce((m, p) => (p.y > m ? p.y : m), 0);
+        const strokeMaxY = currentPoints.reduce((m, p) => (p.y > m ? p.y : m), 0) * (canvasScaleRef.current || 1);
         const vpH = canvasRef.current?.getBoundingClientRect().height || viewportHeight;
         const visibleBottom = scrollYRef.current + vpH;
         const bottomTriggerThreshold = Math.max(70, vpH * 0.14);
@@ -1152,18 +1397,27 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       } else if (obj.type === 'shape') {
         const geom = JSON.parse(obj.geometry_json);
         if (obj.recognized_as === 'circle') {
-          return Math.hypot(geom.cx - point.x, geom.cy - point.y) > eraseRadius;
-        } else if (obj.recognized_as === 'rectangle') {
-          // Check distance to rect center
-          const rx = geom.x + geom.w / 2;
-          const ry = geom.y + geom.h / 2;
-          return Math.hypot(rx - point.x, ry - point.y) > eraseRadius;
+          return Math.hypot(geom.cx - point.x, geom.cy - point.y) > Math.max(eraseRadius, geom.r || 0);
+        } else if (obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') {
+          const pad = 12;
+          return !(
+            point.x >= (geom.x || 0) - pad &&
+            point.x <= (geom.x || 0) + (geom.w || 0) + pad &&
+            point.y >= (geom.y || 0) - pad &&
+            point.y <= (geom.y || 0) + (geom.h || 0) + pad
+          );
         } else if (obj.recognized_as === 'line' || obj.recognized_as === 'arrow') {
-          // Check line midpoint
           const lx = (geom.x1 + geom.x2) / 2;
           const ly = (geom.y1 + geom.y2) / 2;
-          return Math.hypot(lx - point.x, ly - point.y) > eraseRadius;
+          return Math.hypot(lx - point.x, ly - point.y) > Math.max(eraseRadius, Math.hypot(geom.x2 - geom.x1, geom.y2 - geom.y1) * 0.45);
+        } else if (obj.recognized_as === 'path') {
+          return Math.hypot((geom.x || 0) + (geom.w || 120) / 2 - point.x, (geom.y || 0) + (geom.h || 100) / 2 - point.y) > 45;
         }
+      } else if (obj.type === 'text') {
+        const geom = JSON.parse(obj.geometry_json);
+        const tw = geom.w || 120;
+        const th = geom.h || 24;
+        return !(point.x >= (geom.x || 0) - 8 && point.x <= (geom.x || 0) + tw && point.y >= (geom.y || 0) - th && point.y <= (geom.y || 0) + 12);
       } else if (obj.type === 'formula') {
         // Bounding box erase for graphs
         const geom = JSON.parse(obj.geometry_json);
@@ -1191,7 +1445,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           if (obj.recognized_as === 'circle' && g.cx !== undefined && g.r !== undefined) {
             return g.cx + g.r >= minX && g.cx - g.r <= maxX && g.cy + g.r >= minY && g.cy - g.r <= maxY;
           }
-          if (obj.recognized_as === 'rectangle' && g.x !== undefined) {
+          if (obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') {
             return g.x + (g.w || 0) >= minX && g.x <= maxX && g.y + (g.h || 0) >= minY && g.y <= maxY;
           }
           if ((obj.recognized_as === 'line' || obj.recognized_as === 'arrow') && g.x1 !== undefined) {
@@ -1200,6 +1454,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             const sy1 = Math.min(g.y1, g.y2);
             const sy2 = Math.max(g.y1, g.y2);
             return sx2 >= minX && sx1 <= maxX && sy2 >= minY && sy1 <= maxY;
+          }
+          if (obj.recognized_as === 'path' && g.x !== undefined) {
+            return g.x + (g.w || 200) >= minX && g.x <= maxX && g.y + (g.h || 150) >= minY && g.y <= maxY;
           }
         }
         if ((obj.type === 'text' || obj.type === 'formula') && g.x !== undefined && g.y !== undefined) {
@@ -1357,8 +1614,13 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             ctx.strokeStyle = '#0F172A';
             ctx.lineWidth = Math.max(4, strokeSize);
             ctx.lineCap = 'round';
-            if (obj.recognized_as === 'rectangle') {
+            if (obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') {
               ctx.strokeRect(g.x - offsetX, g.y - offsetY, g.w, g.h);
+              if (g.label) {
+                ctx.fillStyle = '#0F172A';
+                ctx.font = 'bold 16px sans-serif';
+                ctx.fillText(String(g.label), (g.x - offsetX) + (g.w || 80) * 0.35, (g.y - offsetY) + (g.h || 60) * 0.55);
+              }
             } else if (obj.recognized_as === 'circle') {
               ctx.beginPath();
               ctx.arc(g.cx - offsetX, g.cy - offsetY, g.r, 0, 2 * Math.PI);
@@ -1598,14 +1860,175 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     setDoPromptState({ overrideObjs, cropBounds });
   };
 
+  const resolveAiDrawBox = (
+    currentObjs: CanvasObject[],
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number },
+    drawBounds?: { minX: number; minY: number; maxX: number; maxY: number },
+    croppedObjs?: CanvasObject[]
+  ): { x: number; y: number; w: number; h: number } => {
+    const vpWidth = canvasRef.current?.getBoundingClientRect().width || (typeof window !== 'undefined' ? window.innerWidth : 1200);
+    if (drawBounds) {
+      return {
+        x: Math.max(24, Math.round(drawBounds.minX)),
+        y: Math.max(24, Math.round(drawBounds.minY)),
+        w: Math.max(260, Math.round(drawBounds.maxX - drawBounds.minX)),
+        h: Math.max(180, Math.round(drawBounds.maxY - drawBounds.minY)),
+      };
+    }
+    if (cropBounds) {
+      const cw = cropBounds.maxX - cropBounds.minX;
+      const ch = cropBounds.maxY - cropBounds.minY;
+      if ((!croppedObjs || croppedObjs.length === 0) && cw >= 180 && ch >= 120) {
+        return {
+          x: Math.max(24, Math.round(cropBounds.minX)),
+          y: Math.max(24, Math.round(cropBounds.minY)),
+          w: Math.round(cw),
+          h: Math.round(ch),
+        };
+      }
+      const rightX = Math.round(cropBounds.maxX + 48);
+      if (rightX + 520 < vpWidth) {
+        return { x: rightX, y: Math.max(40, Math.round(cropBounds.minY)), w: 560, h: 320 };
+      }
+      return {
+        x: Math.max(40, Math.round(cropBounds.minX)),
+        y: Math.round(cropBounds.maxY + 36),
+        w: 580,
+        h: 320,
+      };
+    }
+
+    const scale = canvasScaleRef.current || 1;
+    const logicalVpWidth = Math.max(480, Math.round((canvasRef.current?.getBoundingClientRect().width || viewportWidth) / scale));
+    const minRowY = Math.max(24, Math.round(scrollYRef.current / scale + 24));
+
+    const isAiGeneratedObject = (o: CanvasObject): boolean => {
+      try {
+        const st = o.style_json ? JSON.parse(o.style_json) : null;
+        if (st?.source === 'ai') return true;
+        if (o.type === 'formula') {
+          const g = JSON.parse(o.geometry_json);
+          return g?.card_type === 'ocr_note' || g?.card_type === 'web_search' || g?.card_type === 'visualizer';
+        }
+      } catch { }
+      return false;
+    };
+
+    const getObjectBox = (o: CanvasObject): { x1: number; y1: number; x2: number; y2: number } | null => {
+      try {
+        const g = JSON.parse(o.geometry_json);
+        if (o.type === 'stroke' && Array.isArray(g) && g.length > 0) {
+          let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+          for (const p of g) {
+            if (p && typeof p.x === 'number' && typeof p.y === 'number') {
+              x1 = Math.min(x1, p.x);
+              y1 = Math.min(y1, p.y);
+              x2 = Math.max(x2, p.x);
+              y2 = Math.max(y2, p.y);
+            }
+          }
+          return Number.isFinite(x1) ? { x1, y1, x2, y2 } : null;
+        }
+        if (o.type === 'shape') {
+          if (o.recognized_as === 'circle' && g.cx !== undefined) {
+            const r = g.r || 12;
+            return { x1: g.cx - r - 18, y1: g.cy - r - 18, x2: g.cx + r + 18, y2: g.cy + r + 18 };
+          }
+          if (o.recognized_as === 'logic_gate' && g.x !== undefined) {
+            const gw = g.w || 150;
+            const gh = g.h || 95;
+            const lead = Math.max(40, Math.round(gw * 0.3)) + 36;
+            return { x1: g.x - lead, y1: g.y - 12, x2: g.x + gw + lead, y2: g.y + gh + 16 };
+          }
+          if (o.recognized_as === 'rectangle' && g.x !== undefined) {
+            return { x1: g.x, y1: g.y, x2: g.x + (g.w || 80), y2: g.y + (g.h || 60) };
+          }
+          if ((o.recognized_as === 'line' || o.recognized_as === 'arrow') && g.x1 !== undefined) {
+            return {
+              x1: Math.min(g.x1, g.x2) - 8,
+              y1: Math.min(g.y1, g.y2) - 16,
+              x2: Math.max(g.x1, g.x2) + 8,
+              y2: Math.max(g.y1, g.y2) + 16,
+            };
+          }
+          if (o.recognized_as === 'path' && g.x !== undefined) {
+            return { x1: g.x, y1: g.y, x2: g.x + (g.w || 200), y2: g.y + (g.h || 150) };
+          }
+        }
+        if (o.type === 'text' && g.x !== undefined && g.y !== undefined) {
+          const fs = g.fontSize || 15;
+          const tw = g.w || Math.max(80, String(g.text || '').length * fs * 0.6);
+          const x1 = g.align === 'center' ? g.x - tw / 2 : g.align === 'right' ? g.x - tw : g.x;
+          return { x1, y1: g.y - fs - 4, x2: x1 + tw, y2: g.y + 10 };
+        }
+        if (o.type === 'formula' && g.x !== undefined && g.y !== undefined) {
+          return { x1: g.x, y1: g.y, x2: g.x + (g.w || 520), y2: g.y + (g.h || 340) };
+        }
+      } catch { }
+      return null;
+    };
+
+    const obstacles: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    for (const o of currentObjs) {
+      const box = getObjectBox(o);
+      if (box) obstacles.push(box);
+    }
+    // Always reserve top-left AI DO RESULT card footprint unless user drew inside explicit custom box
+    const topLeftCardBox = {
+      x1: 24,
+      y1: Math.max(16, Math.round((scrollYRef.current + 16) / scale)),
+      x2: 24 + 430,
+      y2: Math.max(16, Math.round((scrollYRef.current + 16) / scale)) + 330,
+    };
+    obstacles.push(topLeftCardBox);
+
+    const findColliders = (cand: { x: number; y: number; w: number; h: number }, pad = 24) =>
+      obstacles.filter(
+        (b) =>
+          cand.x < b.x2 + pad &&
+          cand.x + cand.w + pad > b.x1 &&
+          cand.y < b.y2 + pad &&
+          cand.y + cand.h + pad > b.y1
+      );
+
+    const desiredW = Math.max(430, Math.min(580, Math.round(logicalVpWidth - 510)));
+    const desiredH = 330;
+    const minRightLane = logicalVpWidth >= 920 ? 480 : 40;
+
+    // Scan clean horizontal/vertical slots until zero collision with any stroke, generated text, or card
+    let candX = minRightLane;
+    let candY = logicalVpWidth >= 920 ? minRowY : topLeftCardBox.y2 + 32;
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const hits = findColliders({ x: candX, y: candY, w: desiredW, h: desiredH });
+      if (hits.length === 0) {
+        return { x: candX, y: candY, w: desiredW, h: desiredH };
+      }
+      const nextRightX = Math.max(...hits.map((h) => h.x2)) + 32;
+      if (nextRightX + desiredW <= logicalVpWidth - 20) {
+        candX = Math.round(nextRightX);
+      } else {
+        candX = minRightLane;
+        candY = Math.round(Math.max(...hits.map((h) => h.y2)) + 32);
+      }
+    }
+    // Keep non-overlapping guarantee even if many items exist
+    const maxObsBottom = obstacles.reduce((m, b) => Math.max(m, b.y2), minRowY);
+    void isAiGeneratedObject;
+    return { x: minRightLane, y: Math.round(maxObsBottom + 32), w: desiredW, h: desiredH };
+  };
+
   const handleRunDoInstruction = async (
     rawInstruction: string,
-    explicitContext?: { overrideObjs?: CanvasObject[]; cropBounds?: { minX: number; minY: number; maxX: number; maxY: number } }
+    explicitContext?: {
+      overrideObjs?: CanvasObject[];
+      cropBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+      drawBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+    }
   ) => {
     const instruction = rawInstruction.trim();
     const activeCtx = explicitContext || doPromptState;
     if (!instruction || !activeCtx) return;
-    const { overrideObjs, cropBounds } = activeCtx;
+    const { overrideObjs, cropBounds, drawBounds } = activeCtx;
     setDoPromptState(null);
     setDoInstructionInput('');
     setAnalysisError(null);
@@ -1613,12 +2036,32 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
     try {
       const currentObjs = objectsRef.current || objects;
-      const strokeObjects = overrideObjs
-        ? overrideObjs
-        : currentObjs.filter((o) => o.type === 'stroke' || o.type === 'shape' || o.type === 'text' || o.type === 'formula');
+      // When analyzing the full board (not an explicit crop), inspect user strokes/content first (skip AI result cards)
+      const isUserBoardContent = (o: CanvasObject): boolean => {
+        try {
+          const st = o.style_json ? JSON.parse(o.style_json) : null;
+          if (st?.source === 'ai') return false;
+          if (o.type === 'formula') {
+            const g = JSON.parse(o.geometry_json);
+            if (g?.card_type === 'ocr_note' || g?.card_type === 'web_search' || g?.card_type === 'visualizer') {
+              return false;
+            }
+          }
+        } catch { }
+        return o.type === 'stroke' || o.type === 'shape' || o.type === 'text' || o.type === 'formula';
+      };
 
-      const hasContent = Boolean(cropBounds || strokeObjects.length > 0 || currentObjs.length > 0);
-      const base64Img = hasContent ? await getCanvasImageBase64(overrideObjs, cropBounds) : undefined;
+      const nonCardAiObjs = currentObjs.filter((o) => o.type === 'stroke' || o.type === 'shape' || o.type === 'text');
+      const userBoardObjs = overrideObjs
+        ? overrideObjs
+        : (() => {
+            const pureUser = currentObjs.filter(isUserBoardContent);
+            return pureUser.length > 0 ? pureUser : nonCardAiObjs;
+          })();
+      const strokeObjects = userBoardObjs;
+
+      const hasContent = Boolean(cropBounds || strokeObjects.length > 0);
+      const base64Img = hasContent ? await getCanvasImageBase64(overrideObjs || userBoardObjs, cropBounds) : undefined;
       const strokesJson = strokeObjects.length > 0 ? JSON.stringify(strokeObjects) : undefined;
 
       const data = await askAboutCanvas(user?.token || '', {
@@ -1631,17 +2074,42 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         teacher_email: user?.activeTeacherEmail || (user?.role === 'teacher' ? user.email : undefined),
       });
 
-      const targetX = cropBounds ? Math.max(40, Math.round(cropBounds.minX)) : 120;
-      const targetY = cropBounds
-        ? Math.max(40, Math.round(cropBounds.maxY + 20))
-        : Math.max(70, Math.round(scrollYRef.current + 70));
-
       const cleanAnswer = sanitizeAiText(data.answer);
       const cleanBoardSummary = sanitizeAiText(data.board_summary);
       const cleanKeyPoints = (data.key_points || []).map((p) => sanitizeAiText(p)).filter(Boolean);
       const cleanFollowUps = (data.follow_up_suggestions || []).map((f) => sanitizeAiText(f)).filter(Boolean);
       const plotExpr = data.plottable_expression?.trim() || null;
       const plotTitle = sanitizeAiText(data.plot_title) || (plotExpr ? `y = ${plotExpr}` : null);
+      const rawDrawings = Array.isArray(data.drawing_elements) ? data.drawing_elements : [];
+
+      let workingObjs = [...currentObjs];
+      let drawnCanvasObjects: CanvasObject[] = [];
+      let drawBox: { x: number; y: number; w: number; h: number } | null = null;
+
+      if (rawDrawings.length > 0) {
+        drawBox = resolveAiDrawBox(currentObjs, cropBounds, drawBounds, overrideObjs);
+        const aiStrokeColor = strokeColor === '#0F172A' ? '#0284C7' : '#38BDF8';
+        drawnCanvasObjects = convertDrawingElementsToCanvasObjects(
+          rawDrawings,
+          drawBox,
+          workingObjs.length,
+          aiStrokeColor
+        );
+
+        for (let i = 0; i < drawnCanvasObjects.length; i++) {
+          workingObjs = [...workingObjs, drawnCanvasObjects[i]];
+          objectsRef.current = workingObjs;
+          setObjects(workingObjs);
+          await new Promise((res) => setTimeout(res, 65));
+        }
+      }
+
+      // Always open the AI Do Result card neatly in the top-left of the current viewport
+      const scale = canvasScaleRef.current || 1;
+      const targetX = 24;
+      const targetY = Math.max(16, Math.round((scrollYRef.current + 16) / scale));
+      const cardW = drawnCanvasObjects.length > 0 ? 430 : 520;
+      const cardH = drawnCanvasObjects.length > 0 ? 330 : 390;
 
       const newDoCard: CanvasObject = {
         id: `obj-${crypto.randomUUID()}`,
@@ -1649,7 +2117,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         geometry_json: JSON.stringify({
           card_type: 'ocr_note',
           content_type: 'ai_do',
-          title: instruction,
+          title: drawnCanvasObjects.length > 0 && data.drawing_title
+            ? `${instruction} — ${sanitizeAiText(data.drawing_title)}`
+            : instruction,
           transcription: cleanAnswer,
           board_summary: cleanBoardSummary || null,
           key_points: cleanKeyPoints,
@@ -1659,20 +2129,20 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           summary: cleanKeyPoints.length === 0 ? cleanBoardSummary || undefined : undefined,
           x: targetX,
           y: targetY,
-          w: 540,
-          h: 410,
+          w: cardW,
+          h: cardH,
         }),
-        order_index: currentObjs.length,
+        order_index: workingObjs.length,
       };
 
-      const nextObjects: CanvasObject[] = [...currentObjs, newDoCard];
+      const nextObjects: CanvasObject[] = [...workingObjs, newDoCard];
       if (plotExpr) {
         const plotCard = buildPlotCardFromExpression(
           plotExpr,
           plotTitle || `y = ${plotExpr}`,
-          targetX + 560,
+          targetX + cardW + 24,
           targetY,
-          currentObjs.length + 1
+          nextObjects.length
         );
         if (plotCard) {
           nextObjects.push(plotCard);
@@ -2242,24 +2712,36 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       )}
 
       {/* Region Crop Selection Hint Banner */}
-      {pendingCropTool && (
-        <div className="absolute top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-amber-500/20 backdrop-blur-md border border-amber-400/50 text-amber-200 text-xs font-bold flex items-center gap-3 shadow-xl animate-fade-in">
-          <Crop size={14} className="text-amber-300 shrink-0" />
+      {(pendingCropTool || pendingDrawAreaForDo) && (
+        <div className={`absolute top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl backdrop-blur-md text-xs font-bold flex items-center gap-3 shadow-xl animate-fade-in border ${pendingDrawAreaForDo ? 'bg-sky-500/20 border-sky-400/50 text-sky-100' : 'bg-amber-500/20 border-amber-400/50 text-amber-200'}`}>
+          <Crop size={14} className={`${pendingDrawAreaForDo ? 'text-sky-300' : 'text-amber-300'} shrink-0`} />
           <span>
-            Drag to crop an area for{' '}
-            <strong className="text-white">
-              {pendingCropTool === 'plot'
-                ? 'Plot Math'
-                : pendingCropTool === 'visualize'
-                  ? 'Visualize AI'
-                  : pendingCropTool === 'do'
-                    ? 'Do (Custom AI)'
-                    : 'Web Search'}
-            </strong>
+            {pendingDrawAreaForDo ? (
+              <>Drag a box on the canvas where AI should draw your diagram</>
+            ) : (
+              <>
+                Drag to crop an area for{' '}
+                <strong className="text-white">
+                  {pendingCropTool === 'plot'
+                    ? 'Plot Math'
+                    : pendingCropTool === 'visualize'
+                      ? 'Visualize AI'
+                      : pendingCropTool === 'do'
+                        ? 'Do (Custom AI)'
+                        : 'Web Search'}
+                </strong>
+              </>
+            )}
           </span>
           <button
             type="button"
             onClick={() => {
+              if (pendingDrawAreaForDo) {
+                const draft = pendingDrawAreaForDo;
+                setPendingDrawAreaForDo(null);
+                setDoInstructionInput(draft.promptText);
+                setDoPromptState({ overrideObjs: draft.overrideObjs, cropBounds: draft.cropBounds });
+              }
               setPendingCropTool(null);
               setCropStart(null);
               setCropEnd(null);
@@ -2304,7 +2786,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
               width="20"
               height="20"
               patternUnits="userSpaceOnUse"
-              patternTransform={`translate(0, ${-scrollY})`}
+              patternTransform={`translate(0, ${-scrollY}) scale(${canvasScale})`}
             >
               <path d="M 20 0 L 0 0 0 20" fill="none" stroke="var(--border-subtle)" strokeWidth="0.5" />
             </pattern>
@@ -2312,8 +2794,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         )}
         {snapToGrid && <rect width="100%" height="100%" fill="url(#grid)" />}
 
-        {/* Vertically Scrolled Whiteboard Content Layer */}
-        <g transform={`translate(0, ${-scrollY})`}>
+        {/* Vertically Scrolled & Horizontally Responsive Whiteboard Content Layer */}
+        <g transform={`translate(0, ${-scrollY}) scale(${canvasScale})`}>
         {/* Render Saved Elements */}
         {objects.map((obj) => {
           const style = obj.style_json ? JSON.parse(obj.style_json) : { color: '#38BDF8', width: 3 };
@@ -2343,48 +2825,86 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             const geom = JSON.parse(obj.geometry_json);
             if (obj.recognized_as === 'circle') {
               return (
-                <circle
-                  key={obj.id}
-                  cx={geom.cx}
-                  cy={geom.cy}
-                  r={geom.r}
-                  fill="none"
-                  stroke={style.color}
-                  strokeWidth={style.width}
-                  strokeDasharray={isSelected ? "5 5" : undefined}
-                />
+                <g key={obj.id}>
+                  <circle
+                    cx={geom.cx}
+                    cy={geom.cy}
+                    r={geom.r}
+                    fill={geom.r <= 6 ? style.color : 'none'}
+                    stroke={style.color}
+                    strokeWidth={style.width}
+                    strokeDasharray={isSelected ? "5 5" : undefined}
+                  />
+                  {geom.label && (
+                    <text
+                      x={geom.cx + (geom.r <= 8 ? -18 : 0)}
+                      y={geom.r <= 8 ? geom.cy - 10 : geom.cy + 5}
+                      textAnchor="middle"
+                      fill={style.color}
+                      fontSize={13}
+                      fontWeight="700"
+                    >
+                      {geom.label}
+                    </text>
+                  )}
+                </g>
               );
             } else if (obj.recognized_as === 'rectangle') {
               return (
-                <rect
-                  key={obj.id}
-                  x={geom.x}
-                  y={geom.y}
-                  width={geom.w}
-                  height={geom.h}
-                  fill="none"
-                  stroke={style.color}
-                  strokeWidth={style.width}
-                  strokeDasharray={isSelected ? "5 5" : undefined}
-                  rx={4}
-                />
+                <g key={obj.id}>
+                  <rect
+                    x={geom.x}
+                    y={geom.y}
+                    width={geom.w}
+                    height={geom.h}
+                    fill="none"
+                    stroke={style.color}
+                    strokeWidth={style.width}
+                    strokeDasharray={isSelected ? "5 5" : undefined}
+                    rx={4}
+                  />
+                  {geom.label && (
+                    <text
+                      x={geom.x + geom.w / 2}
+                      y={geom.y + geom.h / 2 + 5}
+                      textAnchor="middle"
+                      fill={style.color}
+                      fontSize={13}
+                      fontWeight="600"
+                    >
+                      {geom.label}
+                    </text>
+                  )}
+                </g>
               );
             } else if (obj.recognized_as === 'line') {
               return (
-                <line
-                  key={obj.id}
-                  x1={geom.x1}
-                  y1={geom.y1}
-                  x2={geom.x2}
-                  y2={geom.y2}
-                  stroke={style.color}
-                  strokeWidth={style.width}
-                  strokeDasharray={isSelected ? "5 5" : undefined}
-                  strokeLinecap="round"
-                />
+                <g key={obj.id}>
+                  <line
+                    x1={geom.x1}
+                    y1={geom.y1}
+                    x2={geom.x2}
+                    y2={geom.y2}
+                    stroke={style.color}
+                    strokeWidth={style.width}
+                    strokeDasharray={isSelected ? "5 5" : (geom.dashed ? "6 4" : undefined)}
+                    strokeLinecap="round"
+                  />
+                  {geom.label && (
+                    <text
+                      x={(geom.x1 + geom.x2) / 2}
+                      y={(geom.y1 + geom.y2) / 2 - 8}
+                      textAnchor="middle"
+                      fill={style.color}
+                      fontSize={12}
+                      fontWeight="600"
+                    >
+                      {geom.label}
+                    </text>
+                  )}
+                </g>
               );
             } else if (obj.recognized_as === 'arrow') {
-              // Draw line + simple arrowhead
               const angle = Math.atan2(geom.y2 - geom.y1, geom.x2 - geom.x1);
               const headLen = 12;
               const arrowX1 = geom.x2 - headLen * Math.cos(angle - Math.PI / 6);
@@ -2396,9 +2916,177 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                   <line x1={geom.x1} y1={geom.y1} x2={geom.x2} y2={geom.y2} strokeDasharray={isSelected ? "5 5" : undefined} />
                   <line x1={geom.x2} y1={geom.y2} x2={arrowX1} y2={arrowY1} />
                   <line x1={geom.x2} y1={geom.y2} x2={arrowX2} y2={arrowY2} />
+                  {geom.label && (
+                    <text
+                      x={(geom.x1 + geom.x2) / 2}
+                      y={(geom.y1 + geom.y2) / 2 - 10}
+                      textAnchor="middle"
+                      fill={style.color}
+                      stroke="none"
+                      fontSize={12}
+                      fontWeight="600"
+                    >
+                      {geom.label}
+                    </text>
+                  )}
+                </g>
+              );
+            } else if (obj.recognized_as === 'path' && geom.d) {
+              return (
+                <path
+                  key={obj.id}
+                  d={geom.d}
+                  fill="none"
+                  stroke={style.color}
+                  strokeWidth={style.width}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeDasharray={isSelected ? "5 5" : undefined}
+                />
+              );
+            } else if (obj.recognized_as === 'logic_gate') {
+              const gx = geom.x || 120;
+              const gy = geom.y || 90;
+              const gw = geom.w || 150;
+              const gh = geom.h || 95;
+              const gateType = String(geom.gate || 'AND').toUpperCase();
+              const hasBubble = gateType === 'NOT' || gateType === 'NAND' || gateType === 'NOR' || gateType === 'XNOR';
+              const bubbleR = 7;
+              const bodyW = hasBubble ? gw - bubbleR * 2 - 2 : gw;
+              const midY = gy + gh / 2;
+              const inputs: string[] = Array.isArray(geom.inputs) && geom.inputs.length > 0
+                ? geom.inputs
+                : gateType === 'NOT' || gateType === 'BUFFER'
+                  ? ['A']
+                  : ['A', 'B'];
+              const leadLen = Math.max(36, Math.round(gw * 0.28));
+              const outLeadLen = Math.max(40, Math.round(gw * 0.3));
+              const inLeftX = gx - leadLen;
+              const outRightX = gx + gw + outLeadLen;
+
+              let gatePath = '';
+              if (gateType === 'NOT' || gateType === 'BUFFER') {
+                gatePath = `M ${gx} ${gy} L ${gx + bodyW} ${midY} L ${gx} ${gy + gh} Z`;
+              } else if (gateType === 'AND' || gateType === 'NAND') {
+                const flatEnd = gx + bodyW * 0.52;
+                const arcRx = bodyW * 0.48;
+                const arcRy = gh / 2;
+                gatePath = `M ${gx} ${gy} L ${flatEnd} ${gy} A ${arcRx} ${arcRy} 0 0 1 ${flatEnd} ${gy + gh} L ${gx} ${gy + gh} Z`;
+              } else {
+                // OR, NOR, XOR, XNOR
+                const backShift = gateType === 'XOR' || gateType === 'XNOR' ? 12 : 0;
+                const bX = gx + backShift;
+                const tipX = gx + bodyW;
+                const curveMid = bX + (tipX - bX) * 0.22;
+                const tipCtrlX = bX + (tipX - bX) * 0.68;
+                gatePath = `M ${bX} ${gy} Q ${curveMid} ${midY} ${bX} ${gy + gh} Q ${tipCtrlX} ${gy + gh} ${tipX} ${midY} Q ${tipCtrlX} ${gy} ${bX} ${gy} Z`;
+              }
+
+              const xorArc = (gateType === 'XOR' || gateType === 'XNOR')
+                ? `M ${gx} ${gy} Q ${gx + gw * 0.14} ${midY} ${gx} ${gy + gh}`
+                : null;
+
+              const inputPositions = inputs.length === 1
+                ? [midY]
+                : inputs.map((_, i) => gy + gh * ((i + 1) / (inputs.length + 1)));
+
+              return (
+                <g key={obj.id} stroke={style.color} strokeWidth={style.width || 2.8} strokeLinecap="round" strokeLinejoin="round">
+                  {/* Input wires & realistic terminal pads */}
+                  {inputPositions.map((iy, idx) => {
+                    const wireEndX = (gateType === 'OR' || gateType === 'NOR' || gateType === 'XOR' || gateType === 'XNOR')
+                      ? gx + Math.round(gw * 0.12)
+                      : gx;
+                    return (
+                      <g key={idx}>
+                        <line x1={inLeftX} y1={iy} x2={wireEndX} y2={iy} />
+                        <circle cx={inLeftX} cy={iy} r={5.5} fill="var(--canvas-bg, #0B2527)" stroke={style.color} strokeWidth={2.2} />
+                        <circle cx={inLeftX} cy={iy} r={2.2} fill={style.color} stroke="none" />
+                        <text
+                          x={inLeftX - 13}
+                          y={iy + 5}
+                          textAnchor="end"
+                          fill={style.color}
+                          stroke="none"
+                          fontSize={15}
+                          fontWeight="800"
+                        >
+                          {inputs[idx]}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* XOR / XNOR extra back curve */}
+                  {xorArc && <path d={xorArc} fill="none" />}
+
+                  {/* Gate body */}
+                  <path
+                    d={gatePath}
+                    fill="rgba(56, 189, 248, 0.14)"
+                    strokeDasharray={isSelected ? "5 5" : undefined}
+                  />
+
+                  {/* Output inversion bubble */}
+                  {hasBubble && (
+                    <circle
+                      cx={gx + bodyW + bubbleR + 1}
+                      cy={midY}
+                      r={bubbleR}
+                      fill="var(--canvas-bg, #0B2527)"
+                    />
+                  )}
+
+                  {/* Output wire & terminal ring */}
+                  <line x1={hasBubble ? gx + bodyW + bubbleR * 2 + 2 : gx + bodyW} y1={midY} x2={outRightX} y2={midY} />
+                  <circle cx={outRightX} cy={midY} r={5.5} fill="var(--canvas-bg, #0B2527)" stroke={style.color} strokeWidth={2.2} />
+                  {geom.output && (
+                    <text
+                      x={outRightX + 13}
+                      y={midY + 5}
+                      textAnchor="start"
+                      fill={style.color}
+                      stroke="none"
+                      fontSize={15}
+                      fontWeight="800"
+                    >
+                      {geom.output}
+                    </text>
+                  )}
+
+                  {/* Gate Name Label */}
+                  <text
+                    x={gx + bodyW * (gateType === 'NOT' ? 0.34 : 0.48)}
+                    y={midY + 5}
+                    textAnchor="middle"
+                    fill={style.color}
+                    stroke="none"
+                    fontSize={14}
+                    fontWeight="800"
+                  >
+                    {geom.label || gateType}
+                  </text>
                 </g>
               );
             }
+          } else if (obj.type === 'text') {
+            const geom = JSON.parse(obj.geometry_json);
+            if (!geom.text) return null;
+            const anchor = geom.align === 'center' ? 'middle' : geom.align === 'right' ? 'end' : 'start';
+            return (
+              <text
+                key={obj.id}
+                x={geom.x || 40}
+                y={geom.y || 40}
+                textAnchor={anchor}
+                fill={style.color}
+                fontSize={geom.fontSize || 15}
+                fontWeight="700"
+                opacity={isSelected ? 0.65 : 0.95}
+              >
+                {geom.text}
+              </text>
+            );
           } else if (obj.type === 'formula') {
             const geom = JSON.parse(obj.geometry_json);
             const maxViewportWidth = typeof window !== 'undefined' ? Math.max(300, window.innerWidth - 30) : 680;
@@ -3137,15 +3825,15 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           />
         )}
 
-        {/* Active Crop Selection Rectangle for AI Analysis Tools */}
-        {pendingCropTool && cropStart && cropEnd && (
+        {/* Active Crop / Draw Target Selection Rectangle for AI Analysis Tools */}
+        {(pendingCropTool || pendingDrawAreaForDo) && cropStart && cropEnd && (
           <rect
             x={Math.min(cropStart.x, cropEnd.x)}
             y={Math.min(cropStart.y, cropEnd.y)}
             width={Math.abs(cropStart.x - cropEnd.x)}
             height={Math.abs(cropStart.y - cropEnd.y)}
-            fill="rgba(251, 191, 36, 0.12)"
-            stroke="#FBBF24"
+            fill={pendingDrawAreaForDo ? 'rgba(56, 189, 248, 0.12)' : 'rgba(251, 191, 36, 0.12)'}
+            stroke={pendingDrawAreaForDo ? '#38BDF8' : '#FBBF24'}
             strokeWidth={2}
             strokeDasharray="6 4"
           />
@@ -3252,14 +3940,48 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                 className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] focus:border-[var(--accent-primary)] rounded-xl text-xs text-[var(--text-primary)] placeholder-[var(--text-secondary)] focus:outline-none resize-none"
               />
 
+              <div className="flex items-center justify-between gap-2 px-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const currentDraft = doInstructionInput;
+                    const prevState = doPromptState;
+                    setDoPromptState(null);
+                    setPendingDrawAreaForDo({
+                      promptText: currentDraft,
+                      overrideObjs: prevState?.overrideObjs,
+                      cropBounds: prevState?.cropBounds,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--accent-primary-soft)] border border-[var(--accent-primary)]/30 text-[10px] font-bold text-[var(--accent-primary)] hover:opacity-90 cursor-pointer"
+                  title="Drag a custom area on the canvas where AI should draw its output"
+                >
+                  <Crop size={12} />
+                  <span>
+                    {doPromptState.drawBounds
+                      ? `Target Area: ${Math.round(doPromptState.drawBounds.maxX - doPromptState.drawBounds.minX)}×${Math.round(doPromptState.drawBounds.maxY - doPromptState.drawBounds.minY)} (Change)`
+                      : 'Pick Draw Area on Board'}
+                  </span>
+                </button>
+                {doPromptState.drawBounds && (
+                  <button
+                    type="button"
+                    onClick={() => setDoPromptState({ ...doPromptState, drawBounds: undefined })}
+                    className="text-[10px] text-[var(--text-secondary)] hover:text-rose-400 cursor-pointer"
+                  >
+                    Reset area
+                  </button>
+                )}
+              </div>
+
               <div className="flex flex-wrap gap-1.5">
                 {[
+                  'Draw logic gate circuit diagram',
                   'Solve step by step',
                   'Explain simply',
                   'Plot a parabolic graph',
                   'Summarize into bullet notes',
                   'Find & fix mistakes',
-                  'Create 2 practice questions',
                 ].map((preset) => (
                   <button
                     key={preset}

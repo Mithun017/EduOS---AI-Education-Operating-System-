@@ -8,7 +8,7 @@ import uuid
 import json
 import base64
 import urllib.parse
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from fastapi import APIRouter, Depends, HTTPException, status, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1427,8 +1427,269 @@ class CanvasAskResponse(BaseModel):
     follow_up_suggestions: List[str] = []
     plottable_expression: Optional[str] = None
     plot_title: Optional[str] = None
+    drawing_elements: List[Dict[str, Any]] = []
+    drawing_title: Optional[str] = None
     analyzed_canvas: bool = False
     provider_used: Optional[str] = None
+
+
+_TRUTH_OPS: Dict[str, Tuple[str, str]] = {
+    "AND": ("C = A · B (A ∧ B)", "Outputs 1 only when all inputs are 1"),
+    "OR": ("C = A + B (A ∨ B)", "Outputs 1 when at least one input is 1"),
+    "NOT": ("Y = A̅ (¬A)", "Inverts the input signal"),
+    "NAND": ("C = (A · B)̅", "Outputs 0 only when all inputs are 1"),
+    "NOR": ("C = (A + B)̅", "Outputs 1 only when all inputs are 0"),
+    "XOR": ("C = A ⊕ B", "Outputs 1 when inputs differ"),
+    "XNOR": ("C = (A ⊕ B)̅", "Outputs 1 when inputs are equal"),
+}
+
+
+def _gate_truth_rows(gate: str) -> List[List[str]]:
+    if gate == "NOT":
+        return [["0", "1"], ["1", "0"]]
+    fn_map = {
+        "AND": lambda a, b: a & b,
+        "OR": lambda a, b: a | b,
+        "NAND": lambda a, b: 1 - (a & b),
+        "NOR": lambda a, b: 1 - (a | b),
+        "XOR": lambda a, b: a ^ b,
+        "XNOR": lambda a, b: 1 - (a ^ b),
+    }
+    fn = fn_map.get(gate, fn_map["AND"])
+    rows: List[List[str]] = []
+    for a in (0, 1):
+        for b in (0, 1):
+            rows.append([str(a), str(b), str(fn(a, b))])
+    return rows
+
+
+def _is_logic_gate_draw_request(question: str, board_summary: str, answer: str, board_context: str) -> bool:
+    q = question.lower()
+    combined = f"{q} {board_summary.lower()} {answer.lower()} {board_context.lower()}"
+    explicit_draw = any(k in q for k in ("draw", "create", "make", "build", "diagram", "circuit", "gate", "sketch", "design", "show"))
+    gate_terms = any(k in q for k in ("logic gate", "and gate", "or gate", "not gate", "nand", "nor gate", "xor", "xnor", "half adder", "full adder", "circuit"))
+    board_truth_table = ("truth table" in combined or "^" in combined or "∧" in combined) and ("gate" in q or "circuit" in q)
+    return gate_terms or (explicit_draw and board_truth_table)
+
+
+def _infer_gate_types(question: str, board_summary: str, answer: str, board_context: str) -> List[str]:
+    q_up = question.upper()
+    if "HALF ADDER" in q_up:
+        return ["HALF_ADDER"]
+    found: List[str] = []
+    for gate_name in ("XNOR", "NAND", "XOR", "NOR", "AND", "NOT", "OR"):
+        if re.search(rf"\b{gate_name}\b", q_up):
+            if gate_name not in found:
+                found.append(gate_name)
+    if found:
+        return found[:2]
+    # Inspect board summary / answer / context for gate implied by truth table (e.g. A B ^ C -> AND)
+    context_up = f"{board_summary} {board_context} {answer}".upper()
+    for gate_name in ("XNOR", "NAND", "XOR", "NOR", "AND", "NOT", "OR"):
+        if re.search(rf"\b{gate_name}\s+GATE\b", context_up):
+            return [gate_name]
+    if "^" in context_up or "∧" in context_up or "0 1 0" in context_up or "1 1 1" in context_up:
+        return ["AND"]
+    if "∨" in context_up:
+        return ["OR"]
+    if "⊕" in context_up:
+        return ["XOR"]
+    return ["AND"]
+
+
+def _truth_table_explicitly_requested(question: str) -> bool:
+    q = question.lower()
+    return bool(re.search(r"\b(truth\s*table|table|all\s+rows|full\s+rows)\b", q))
+
+
+def _build_logic_gate_circuit(
+    gates: List[str],
+    inputs_hint: Optional[List[str]] = None,
+    output_hint: Optional[str] = None,
+    include_truth_table: bool = False,
+    detected_rows: Optional[List[List[str]]] = None,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Build crisp IEEE-standard logic gate circuit elements strictly matching what was requested."""
+    if gates == ["HALF_ADDER"]:
+        title = "Half Adder Logic Circuit (XOR + AND)"
+        elements: List[Dict[str, Any]] = [
+            {"kind": "text", "x": 20, "y": 24, "text": title, "fontSize": 16},
+            {"kind": "circle", "cx": 42, "cy": 100, "r": 5, "label": "A"},
+            {"kind": "circle", "cx": 42, "cy": 220, "r": 5, "label": "B"},
+            {"kind": "line", "x1": 42, "y1": 100, "x2": 180, "y2": 100},
+            {"kind": "line", "x1": 90, "y1": 100, "x2": 90, "y2": 205},
+            {"kind": "circle", "cx": 90, "cy": 100, "r": 4},
+            {"kind": "line", "x1": 90, "y1": 205, "x2": 180, "y2": 205},
+            {"kind": "line", "x1": 42, "y1": 220, "x2": 180, "y2": 245},
+            {"kind": "line", "x1": 120, "y1": 220, "x2": 120, "y2": 140},
+            {"kind": "circle", "cx": 120, "cy": 220, "r": 4},
+            {"kind": "line", "x1": 120, "y1": 140, "x2": 180, "y2": 140},
+            {"kind": "logic_gate", "gate": "XOR", "x": 180, "y": 80, "w": 150, "h": 80, "inputs": ["A", "B"], "output": "Sum = A ⊕ B", "label": "XOR"},
+            {"kind": "logic_gate", "gate": "AND", "x": 180, "y": 190, "w": 150, "h": 80, "inputs": ["A", "B"], "output": "Carry = A · B", "label": "AND"},
+            {"kind": "text", "x": 20, "y": 310, "text": "Sum = A ⊕ B   |   Carry = A · B", "fontSize": 14},
+        ]
+        return title, elements
+
+    primary = gates[0] if gates else "AND"
+    if inputs_hint and len(inputs_hint) >= 1:
+        g_inputs = inputs_hint[:3] if primary != "NOT" else [inputs_hint[0]]
+    else:
+        g_inputs = ["A"] if primary == "NOT" else ["A", "B"]
+    out_label = (output_hint or ("Y" if len(g_inputs) != 2 or "C" in g_inputs else "C")).strip() or "C"
+    title = f"{len(g_inputs)}-Input {primary} Logic Gate" if primary != "NOT" else "NOT Inverter Gate"
+    return title, _clean_gate_diagram_elements(
+        [{"kind": "logic_gate", "gate": primary, "x": 115, "y": 85, "w": 160, "h": max(95, 36 * len(g_inputs)), "inputs": g_inputs, "output": out_label, "label": primary}],
+        inputs_hint=g_inputs,
+        include_truth_table=include_truth_table,
+        detected_rows=detected_rows,
+    )
+
+
+def _clean_gate_diagram_elements(
+    elements: List[Dict[str, Any]],
+    inputs_hint: Optional[List[str]] = None,
+    include_truth_table: bool = False,
+    detected_rows: Optional[List[List[str]]] = None,
+) -> List[Dict[str, Any]]:
+    """Strip duplicate pin wires/labels; draw truth table ONLY when requested, matching exact board rows."""
+    gates = [el for el in elements if el.get("kind") == "logic_gate"]
+    if not gates:
+        return elements
+
+    if len(gates) == 1:
+        g = dict(gates[0])
+        gate_type = str(g.get("gate") or "AND").upper()
+        if inputs_hint and len(inputs_hint) >= 1:
+            g_inputs = inputs_hint
+        else:
+            raw_in = g.get("inputs") or (["A"] if gate_type in ("NOT", "BUFFER") else ["A", "B"])
+            g_inputs = [re.sub(r"^(?:input|in)\s+", "", str(x), flags=re.I).strip() or "A" for x in raw_in][:4]
+        raw_out = str(g.get("output") or "Y").strip()
+        raw_out = re.sub(r"^(?:output|out)\s+", "", raw_out, flags=re.I).strip() or "Y"
+
+        # Center the gate prominently when no truth table was asked for
+        gate_x = 115 if include_truth_table else 165
+        gate_w = 160 if include_truth_table else 210
+        gate_h = max(95 if include_truth_table else 120, 38 * len(g_inputs))
+
+        cleaned_single: List[Dict[str, Any]] = [
+            {"kind": "logic_gate", "gate": gate_type, "x": gate_x, "y": 85, "w": gate_w, "h": gate_h, "inputs": g_inputs, "output": raw_out, "label": gate_type},
+        ]
+        expr_rhs = f" {' · '.join(g_inputs)}" if gate_type == "AND" else (
+            f" {' + '.join(g_inputs)}" if gate_type == "OR" else (
+                f" {' ⊕ '.join(g_inputs)}" if gate_type == "XOR" else _TRUTH_OPS.get(gate_type, ("", ""))[0]
+            )
+        )
+        formula_line = f"{raw_out} = {expr_rhs.strip()}" if "=" not in raw_out and expr_rhs else _TRUTH_OPS.get(gate_type, (f"{raw_out}", ""))[0]
+        cleaned_single.append({"kind": "text", "x": 24, "y": 32, "text": f"{len(g_inputs)}-Input {gate_type} Logic Gate" if gate_type != "NOT" else "NOT Inverter Gate", "fontSize": 17})
+        cleaned_single.append({"kind": "text", "x": 24, "y": 275, "text": f"Boolean Expression: {formula_line}", "fontSize": 14})
+
+        if not include_truth_table:
+            return cleaned_single
+
+        # Only include truth table when requested, and strictly use user's exact rows if present
+        expected_cols = len(g_inputs) + 1
+        rows_to_draw: List[List[str]] = []
+        if detected_rows:
+            rows_to_draw = [r for r in detected_rows if isinstance(r, list) and len(r) == expected_cols][:8]
+        if not rows_to_draw:
+            if len(g_inputs) == 2 and gate_type in ("AND", "OR", "NAND", "NOR", "XOR", "XNOR", "NOT"):
+                rows_to_draw = _gate_truth_rows(gate_type)
+            elif len(g_inputs) == 1 and gate_type == "NOT":
+                rows_to_draw = _gate_truth_rows("NOT")
+
+        if rows_to_draw:
+            headers = list(g_inputs) + [raw_out]
+            tx, ty, tw = 380, 60, 200
+            row_h = 36
+            th = 36 + len(rows_to_draw) * row_h
+            col_w = tw / expected_cols
+            cleaned_single.append({"kind": "rect", "x": tx, "y": ty, "w": tw, "h": th})
+            cleaned_single.append({"kind": "line", "x1": tx, "y1": ty + 36, "x2": tx + tw, "y2": ty + 36})
+            for c_idx in range(1, expected_cols):
+                cx = round(tx + c_idx * col_w, 1)
+                cleaned_single.append({"kind": "line", "x1": cx, "y1": ty, "x2": cx, "y2": ty + th})
+            for c_idx, h_text in enumerate(headers):
+                hx = round(tx + (c_idx + 0.5) * col_w, 1)
+                cleaned_single.append({"kind": "text", "x": hx, "y": ty + 24, "text": h_text, "fontSize": 14, "align": "center"})
+            for r_idx, row in enumerate(rows_to_draw):
+                ry = ty + 36 + r_idx * row_h + 24
+                if r_idx > 0:
+                    cleaned_single.append({"kind": "line", "x1": tx, "y1": ty + 36 + r_idx * row_h, "x2": tx + tw, "y2": ty + 36 + r_idx * row_h})
+                for c_idx, cell in enumerate(row):
+                    cx = round(tx + (c_idx + 0.5) * col_w, 1)
+                    cleaned_single.append({"kind": "text", "x": cx, "y": ry, "text": str(cell), "fontSize": 14, "align": "center"})
+        return cleaned_single
+
+    # Multi-gate circuit: keep gate primitives + connecting wires, but strip colliding Input/Output pin text
+    pin_labels = set()
+    for g in gates:
+        for inp in (g.get("inputs") or []):
+            s = str(inp).strip().lower()
+            pin_labels.update({s, f"input {s}"})
+        out_s = str(g.get("output") or "").strip().lower()
+        if out_s:
+            pin_labels.update({out_s, f"output {out_s}"})
+
+    filtered: List[Dict[str, Any]] = []
+    for el in elements:
+        if el.get("kind") == "text":
+            txt = str(el.get("text") or el.get("label") or "").strip().lower()
+            if txt in pin_labels or re.match(r"^(input|output)\s+[a-z0-9]$", txt):
+                continue
+        filtered.append(el)
+    return filtered
+
+
+def _normalize_drawing_elements(raw_elements: Any) -> List[Dict[str, Any]]:
+    """Validate and normalize AI-generated vector drawing primitives."""
+    if not isinstance(raw_elements, list):
+        return []
+    allowed_kinds = {"logic_gate", "rect", "rectangle", "circle", "line", "wire", "arrow", "text", "path"}
+    normalized: List[Dict[str, Any]] = []
+    for item in raw_elements[:48]:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind not in allowed_kinds:
+            continue
+        if kind == "rectangle":
+            kind = "rect"
+        elif kind == "wire":
+            kind = "line"
+
+        clean_item: Dict[str, Any] = {"kind": kind}
+        for num_key in ("x", "y", "w", "h", "cx", "cy", "r", "x1", "y1", "x2", "y2", "fontSize"):
+            if num_key in item and isinstance(item[num_key], (int, float)):
+                clean_item[num_key] = round(float(item[num_key]), 2)
+
+        if kind == "logic_gate":
+            gate_val = str(item.get("gate") or item.get("label") or "AND").strip().upper()
+            clean_item["gate"] = gate_val if gate_val in ("AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR", "BUFFER") else "AND"
+            if isinstance(item.get("inputs"), list):
+                clean_item["inputs"] = [_clean_plain_text(inp) for inp in item["inputs"][:4] if _clean_plain_text(inp)]
+            if item.get("output") is not None:
+                clean_item["output"] = _clean_plain_text(item.get("output"))
+            clean_item.setdefault("x", 120)
+            clean_item.setdefault("y", 90)
+            clean_item.setdefault("w", 150)
+            clean_item.setdefault("h", 95)
+        if kind == "path" and isinstance(item.get("d"), str) and item["d"].strip():
+            clean_item["d"] = item["d"].strip()
+        elif kind == "path":
+            continue
+        if item.get("text") is not None:
+            clean_item["text"] = _clean_plain_text(item.get("text"))
+        if item.get("label") is not None:
+            clean_item["label"] = _clean_plain_text(item.get("label"))
+        if item.get("align") in ("left", "center", "right"):
+            clean_item["align"] = item.get("align")
+        if item.get("color") and isinstance(item["color"], str):
+            clean_item["color"] = item["color"].strip()[:24]
+        if item.get("dashed") is True:
+            clean_item["dashed"] = True
+        normalized.append(clean_item)
+    return normalized
 
 
 def _extract_board_text_context(strokes_json: Optional[str]) -> str:
@@ -1466,23 +1727,139 @@ def _extract_board_text_context(strokes_json: Optional[str]) -> str:
     return "\n".join(parts)
 
 
+async def _analyze_canvas_before_do(
+    orchestrator: AIOrchestrator,
+    tenant_id: str,
+    image_base64: Optional[str],
+    board_context: str,
+    question: str,
+    topic_line: str,
+) -> Tuple[str, Optional[List[str]], Optional[str], Optional[str], Optional[List[List[str]]]]:
+    """Stage 1: Inspect the whiteboard visually first so Do acts strictly on verified canvas content."""
+    if not image_base64:
+        return "", None, None, None, None
+
+    vision_prompt = (
+        "You are a precision whiteboard inspection engine.\n"
+        "FIRST analyze everything written or drawn on the attached whiteboard image before generating any answer.\n"
+        "Carefully preserve the EXACT rows written by the user without inventing missing rows, and distinguish input columns from output columns (for example, 'A B ^ C' with rows 0 1 0 / 1 0 0 / 1 1 1 has 2 inputs ['A', 'B'], operator '^' = AND, output 'C', and 3 rows — NOT 4 rows).\n"
+        "Return ONLY raw valid JSON (no markdown fences):\n"
+        "{\n"
+        '  "transcribed_content": "Exact text, truth table rows, equations, or symbols seen on the board",\n'
+        '  "content_summary": "1 concise sentence summarizing what is drawn/written",\n'
+        '  "detected_inputs": ["List of input labels if truth table or logic diagram, else empty []"],\n'
+        '  "detected_output": "Output variable name if applicable, else null",\n'
+        '  "detected_gate": "AND | OR | NOT | NAND | NOR | XOR | XNOR | null",\n'
+        '  "detected_rows": [["Exact rows as arrays of strings if a table is shown on the board, else []"]]\n'
+        "}"
+    )
+    ctx_line = f"{board_context}\n" if board_context else ""
+    req = AIRequest(
+        messages=[AIMessage(role="user", content=f"{topic_line}{ctx_line}Inspect this whiteboard for instruction: {question}", image_base64=image_base64)],
+        system_prompt=vision_prompt,
+        temperature=0.0,
+        max_tokens=700,
+        institution_id=tenant_id,
+        image_base64=image_base64,
+        disable_thinking=True,
+    )
+    raw = ""
+    try:
+        async for chunk in orchestrator.generate_stream(req):
+            if chunk.text:
+                raw += chunk.text
+    except Exception as e:
+        logger.warning(f"Stage-1 canvas vision analysis warning: {e}")
+        return "", None, None, None, None
+
+    parsed = _extract_json_object(raw)
+    if not parsed:
+        return "", None, None, None, None
+
+    transcribed = _clean_plain_text(parsed.get("transcribed_content"))
+    summary = _clean_plain_text(parsed.get("content_summary"))
+    det_inputs = parsed.get("detected_inputs")
+    inputs_clean = [_clean_plain_text(x) for x in det_inputs if _clean_plain_text(x)][:4] if isinstance(det_inputs, list) else None
+    det_out = _clean_plain_text(parsed.get("detected_output")) or None
+    det_gate_raw = str(parsed.get("detected_gate") or "").strip().upper()
+    det_gate = det_gate_raw if det_gate_raw in ("AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR") else None
+    det_rows_raw = parsed.get("detected_rows")
+    det_rows: Optional[List[List[str]]] = None
+    if isinstance(det_rows_raw, list):
+        cleaned_rows = [
+            [str(c).strip() for c in r]
+            for r in det_rows_raw
+            if isinstance(r, list) and len(r) >= 2
+        ]
+        if cleaned_rows:
+            det_rows = cleaned_rows
+
+    parts = []
+    if transcribed:
+        parts.append(f"Verified Board Transcription: {transcribed}")
+    if summary:
+        parts.append(f"Verified Board Summary: {summary}")
+    if inputs_clean:
+        parts.append(f"Detected Inputs: {', '.join(inputs_clean)}" + (f" -> Output: {det_out}" if det_out else ""))
+    if det_gate:
+        parts.append(f"Detected Logic Gate from Board: {det_gate}")
+    if det_rows:
+        parts.append(f"Exact Board Rows ({len(det_rows)} rows): {det_rows}")
+    return "\n".join(parts), inputs_clean or None, det_out, det_gate, det_rows
+
+
 @router.post("/ask-about-canvas", response_model=CanvasAskResponse)
 async def ask_about_canvas(
     payload: CanvasAskRequest,
     token_payload: dict = Depends(get_current_token_payload),
     db: AsyncSession = Depends(get_db),
 ):
-    """Analyze the current whiteboard canvas (image + vector/formula objects) and answer a student or teacher question."""
+    """Analyze the current whiteboard canvas first (image + vector/formula objects), then execute user instruction."""
     tenant_id = (token_payload or {}).get("institution_id") or "demo-inst-001"
     orchestrator = AIOrchestrator()
     board_context = _extract_board_text_context(payload.strokes_json)
     has_canvas = bool(payload.image_base64 or board_context)
     role_label = "teacher preparing explanations" if payload.role == "teacher" else "student learning in class"
+    topic_line = f"Topic: {payload.topic_name}\n" if payload.topic_name else ""
+
+    # Stage 1: Analyze the canvas thoroughly BEFORE generating response/drawings
+    verified_analysis, stage1_inputs, stage1_output, stage1_gate, stage1_rows = await _analyze_canvas_before_do(
+        orchestrator=orchestrator,
+        tenant_id=tenant_id,
+        image_base64=payload.image_base64,
+        board_context=board_context,
+        question=payload.question.strip(),
+        topic_line=topic_line,
+    )
+
+    # Guard: if user references "this" ("create for this", "solve this") on a completely empty canvas
+    q_lower = payload.question.strip().lower()
+    references_board = bool(re.search(r"\b(this|these|above|drawn|written|diagram|table)\b", q_lower))
+    has_explicit_spec = bool(re.search(r"\b(and|or|not|nand|nor|xor|xnor|half adder|parabol|sine|cos|triangle|circle|y\s*=)\b", q_lower))
+    if not has_canvas and references_board and not has_explicit_spec:
+        return CanvasAskResponse(
+            answer="The whiteboard appears empty right now. Please write or draw your content on the board (or specify what you want created, such as 'draw an AND logic gate') and run Do again.",
+            board_summary=None,
+            key_points=["Write or draw on the whiteboard first", "Or name the exact gate, formula, or diagram in Do"],
+            follow_up_suggestions=["Draw AND logic gate circuit", "Plot a parabolic graph", "Explain simply"],
+            drawing_elements=[],
+            analyzed_canvas=False,
+        )
 
     system_prompt = (
-        f"You are EduOS AI Assistant helping a {role_label}.\n"
-        "Inspect the provided whiteboard image (if attached) and board telemetry carefully to understand any equations, diagrams, handwriting, or notes on the canvas, and answer or execute the user's instruction clearly and accurately.\n"
-        "FORMATTING RULES: Write every text field in clean, natural plain text. NEVER use markdown formatting like **, *, #, or backticks (`). Use numbered lists (1., 2., 3.) or clean Unicode math symbols (like x², y², √x, π, ×, ÷) instead.\n"
+        f"You are EduOS AI Assistant helping a {role_label} on an interactive digital whiteboard.\n"
+        "Inspect the provided whiteboard image (if attached) and board telemetry carefully to understand any equations, truth tables, logic gates, diagrams, handwriting, or notes on the canvas, and execute or answer ONLY what the user asked.\n"
+        "STRICT SCOPE RULE: Do ONLY what the user requested — do NOT over-perform or add unrequested truth tables, extra gates, or extra rows not present on the board. If the user wrote rows and asked 'logic gate for this', draw ONLY the logic gate symbol (do NOT redraw their truth table unless they explicitly asked for a truth table). Stick strictly to the exact values/rows shown on the board.\n"
+        "FORMATTING RULES: Write every text field in clean, natural plain text. NEVER use markdown formatting like **, *, #, or backticks (`). Use numbered lists (1., 2., 3.) or clean Unicode math symbols (like x², y², √x, π, ×, ÷, ·, ⊕) instead.\n"
+        "CANVAS DRAWING CAPABILITY: Whenever the user asks to draw, create, build, make, sketch, diagram, wire, or construct something directly on the whiteboard (such as logic gates, circuit diagrams, flowcharts, geometry shapes, or labeled diagrams), populate \"drawing_title\" and \"drawing_elements\" inside a 600x340 coordinate box using any of these vector objects:\n"
+        '  - {"kind": "logic_gate", "gate": "AND|OR|NOT|NAND|NOR|XOR|XNOR", "x": 115, "y": 85, "w": 160, "h": 105, "inputs": ["A", "B"], "output": "Y", "label": "AND"}\n'
+        '    (IMPORTANT for logic_gate: it AUTOMATICALLY draws its own input wires, terminal pins, input letters, output wire, and output label — NEVER add extra line or text items for its inputs/output pins!)\n'
+        '  - {"kind": "rect", "x": 380, "y": 60, "w": 190, "h": 180, "label": "Optional box label"}\n'
+        '  - {"kind": "circle", "cx": 150, "cy": 150, "r": 45, "label": "Optional"}\n'
+        '  - {"kind": "line", "x1": 60, "y1": 120, "x2": 180, "y2": 120}\n'
+        '  - {"kind": "arrow", "x1": 200, "y1": 120, "x2": 320, "y2": 120, "label": "Signal"}\n'
+        '  - {"kind": "text", "x": 20, "y": 30, "text": "Title or label", "fontSize": 16}\n'
+        '  - {"kind": "path", "d": "M 50 50 L 150 50 L 100 130 Z"}\n'
         "Return ONLY a valid JSON object (no markdown fences) with these exact keys:\n"
         "{\n"
         '  "answer": "Clear, well-structured, concise step-by-step response in plain text addressing the user instruction in context of the board",\n'
@@ -1490,12 +1867,14 @@ async def ask_about_canvas(
         '  "key_points": ["Up to 3 concise takeaway points"],\n'
         '  "follow_up_suggestions": ["Up to 3 short follow-up actions the user can tap next"],\n'
         '  "plottable_expression": "ONLY if the user asks to plot/graph a curve/function, provide a valid right-hand-side math expression of y = f(x) in mathjs syntax using variable x (e.g. \'x^2\', \'sin(x)\', \'2*x + 1\'); otherwise null",\n'
-        '  "plot_title": "Short title for the plotted curve if plottable_expression is non-null (e.g. \'y = x² (Parabolic Graph)\'), otherwise null"\n'
+        '  "plot_title": "Short title for the plotted curve if plottable_expression is non-null (e.g. \'y = x² (Parabolic Graph)\'), otherwise null",\n'
+        '  "drawing_title": "Short title of the diagram/circuit if drawing on canvas, otherwise null",\n'
+        '  "drawing_elements": []\n'
         "}"
     )
 
-    topic_line = f"Topic: {payload.topic_name}\n" if payload.topic_name else ""
-    ctx_line = f"{board_context}\n" if board_context else "No vector objects detected on canvas.\n"
+    ctx_parts = [p for p in [board_context, verified_analysis] if p]
+    ctx_line = ("\n".join(ctx_parts) + "\n") if ctx_parts else "No vector objects detected on canvas.\n"
     user_prompt = f"{topic_line}{ctx_line}User Question: {payload.question.strip()}"
 
     req = AIRequest(
@@ -1564,19 +1943,64 @@ async def ask_about_canvas(
         # Trim an incomplete open parenthesis fragment if the LLM hit a hard token boundary
         if raw_text.count('"') % 2 == 1:
             clean_answer = re.sub(r"\s*\([^)]*$", "", clean_answer).strip()
+        board_summary_clean = _clean_plain_text(parsed.get("board_summary")) or None
         kps = parsed.get("key_points")
         fups = parsed.get("follow_up_suggestions")
         raw_expr = parsed.get("plottable_expression")
         plottable_expr = str(raw_expr).strip() if isinstance(raw_expr, str) and str(raw_expr).strip().lower() not in ("", "null", "none") else None
         raw_plot_title = parsed.get("plot_title")
         plot_title = _clean_plain_text(raw_plot_title) if isinstance(raw_plot_title, str) and str(raw_plot_title).strip().lower() not in ("", "null", "none") else None
+
+        drawing_elements = _normalize_drawing_elements(parsed.get("drawing_elements"))
+        raw_draw_title = parsed.get("drawing_title")
+        drawing_title = _clean_plain_text(raw_draw_title) if isinstance(raw_draw_title, str) and str(raw_draw_title).strip().lower() not in ("", "null", "none") else None
+
+        if _is_logic_gate_draw_request(payload.question, board_summary_clean or "", clean_answer, f"{board_context}\n{verified_analysis}"):
+            want_table = _truth_table_explicitly_requested(payload.question)
+            has_logic_gate_prim = any(el.get("kind") == "logic_gate" for el in drawing_elements)
+            inferred_gates = [stage1_gate] if stage1_gate and not re.search(r"\b(HALF ADDER|XNOR|NAND|XOR|NOR|AND|NOT|OR)\b", payload.question.upper()) else _infer_gate_types(
+                payload.question,
+                board_summary_clean or "",
+                clean_answer,
+                f"{board_context}\n{verified_analysis}",
+            )
+            if not has_logic_gate_prim:
+                drawing_title, drawing_elements = _build_logic_gate_circuit(
+                    inferred_gates,
+                    inputs_hint=stage1_inputs,
+                    output_hint=stage1_output,
+                    include_truth_table=want_table,
+                    detected_rows=stage1_rows,
+                )
+            else:
+                gate_count = sum(1 for el in drawing_elements if el.get("kind") == "logic_gate")
+                if gate_count == 1:
+                    if stage1_output:
+                        for el in drawing_elements:
+                            if el.get("kind") == "logic_gate":
+                                el["output"] = stage1_output
+                    drawing_elements = _clean_gate_diagram_elements(
+                        drawing_elements,
+                        inputs_hint=stage1_inputs,
+                        include_truth_table=want_table,
+                        detected_rows=stage1_rows,
+                    )
+                else:
+                    drawing_elements = _clean_gate_diagram_elements(
+                        drawing_elements,
+                        include_truth_table=want_table,
+                        detected_rows=stage1_rows,
+                    )
+
         return CanvasAskResponse(
             answer=clean_answer,
-            board_summary=_clean_plain_text(parsed.get("board_summary")) or None,
+            board_summary=board_summary_clean,
             key_points=[_clean_plain_text(x) for x in kps if _clean_plain_text(x)][:4] if isinstance(kps, list) else [],
             follow_up_suggestions=[_clean_plain_text(x) for x in fups if _clean_plain_text(x)][:3] if isinstance(fups, list) else [],
             plottable_expression=plottable_expr,
             plot_title=plot_title,
+            drawing_elements=drawing_elements,
+            drawing_title=drawing_title,
             analyzed_canvas=has_canvas,
             provider_used=provider_used,
         )
@@ -1585,6 +2009,19 @@ async def ask_about_canvas(
     cleaned = re.sub(r'^\{\s*(?:"answer"\s*:\s*"?)?', "", cleaned).rstrip("}").strip()
     if not cleaned:
         cleaned = "I inspected the current topic and canvas. Please share a bit more detail or draw/write on the board so I can walk through it step by step."
+
+    fallback_draw_elements: List[Dict[str, Any]] = []
+    fallback_draw_title: Optional[str] = None
+    if _is_logic_gate_draw_request(payload.question, "", cleaned, board_context):
+        gates = _infer_gate_types(payload.question, "", cleaned, board_context)
+        fallback_draw_title, fallback_draw_elements = _build_logic_gate_circuit(
+            gates,
+            inputs_hint=stage1_inputs,
+            output_hint=stage1_output,
+            include_truth_table=_truth_table_explicitly_requested(payload.question),
+            detected_rows=stage1_rows,
+        )
+
     return CanvasAskResponse(
         answer=cleaned,
         board_summary="Canvas context analyzed" if has_canvas else None,
@@ -1592,6 +2029,8 @@ async def ask_about_canvas(
         follow_up_suggestions=["Explain step by step", "Give a simple example", "Practice question"],
         plottable_expression=None,
         plot_title=None,
+        drawing_elements=fallback_draw_elements,
+        drawing_title=fallback_draw_title,
         analyzed_canvas=has_canvas,
         provider_used=provider_used,
     )

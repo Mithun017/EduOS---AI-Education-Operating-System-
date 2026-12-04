@@ -9,7 +9,7 @@ const customLogger = {
   error(msg: string, options?: Parameters<typeof baseLogger.error>[1]) {
     if (
       msg.includes('http proxy error') &&
-      (msg.includes('ECONNREFUSED') || msg.includes('ECONNRESET') || msg.includes('ECONNABORTED'))
+      (msg.includes('ECONNREFUSED') || msg.includes('ECONNRESET') || msg.includes('ECONNABORTED') || msg.includes('ETIMEDOUT'))
     ) {
       const now = Date.now()
       if (now - lastBackendNoticeAt > 5000) {
@@ -48,6 +48,8 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        timeout: 120000,
+        proxyTimeout: 120000,
         configure: createHttpProxyErrorHandler(),
       },
       '/ws': {
@@ -65,6 +67,8 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        timeout: 120000,
+        proxyTimeout: 120000,
         configure: createHttpProxyErrorHandler(),
       },
       '/ws': {

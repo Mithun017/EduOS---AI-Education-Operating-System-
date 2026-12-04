@@ -705,18 +705,25 @@ export const saveCanvasObjects = async (
   sessionId: string,
   objects: CanvasObject[]
 ): Promise<{ status: string; saved_count: number }> => {
-  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/${sessionId}/objects`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${token}`
-    },
-    body: JSON.stringify({ objects })
-  });
-  if (!response.ok) {
-    throw new Error("Failed to save canvas objects");
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 12000);
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/v1/canvas/${sessionId}/objects`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ objects }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to save canvas objects (${response.status})`);
+    }
+    return response.json();
+  } finally {
+    window.clearTimeout(timeoutId);
   }
-  return response.json();
 };
 
 export interface RecognizeFormulaResult {
@@ -941,6 +948,31 @@ export const visualizeConceptForSelection = async (
   return response.json();
 };
 
+export interface CanvasDrawingElement {
+  kind: "logic_gate" | "rect" | "circle" | "line" | "arrow" | "text" | "path";
+  gate?: string;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  cx?: number;
+  cy?: number;
+  r?: number;
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
+  d?: string;
+  inputs?: string[];
+  output?: string;
+  label?: string;
+  text?: string;
+  fontSize?: number;
+  align?: "left" | "center" | "right";
+  color?: string;
+  dashed?: boolean;
+}
+
 export interface CanvasAskResponse {
   answer: string;
   board_summary?: string | null;
@@ -948,6 +980,8 @@ export interface CanvasAskResponse {
   follow_up_suggestions: string[];
   plottable_expression?: string | null;
   plot_title?: string | null;
+  drawing_elements?: CanvasDrawingElement[];
+  drawing_title?: string | null;
   analyzed_canvas: boolean;
   provider_used?: string | null;
 }

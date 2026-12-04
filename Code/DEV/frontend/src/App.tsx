@@ -341,7 +341,7 @@ function App() {
         <div
           className={`transition-all duration-300 flex flex-col gap-3 shrink-0 h-full max-h-full overflow-y-auto scrollbar-thin z-50 ${
             sidebarOpen
-              ? 'fixed inset-y-0 left-0 w-72 p-3 bg-[var(--bg-app)] shadow-2xl md:relative md:inset-auto md:w-72 md:p-0 md:bg-transparent md:shadow-none opacity-100'
+              ? 'fixed inset-y-0 left-0 w-72 p-3 bg-[var(--bg-app)] shadow-2xl md:relative md:inset-auto md:w-64 lg:w-72 md:p-0 md:bg-transparent md:shadow-none opacity-100'
               : 'w-0 opacity-0 overflow-hidden pointer-events-none p-0 border-0'
           }`}
         >
@@ -416,7 +416,7 @@ function App() {
         </div>
 
         {/* Feature Workspace with React Router Paths */}
-        <div className="flex-1 h-full min-h-0 transition-all duration-300 overflow-hidden">
+        <div className="flex-1 min-w-0 h-full min-h-0 transition-all duration-300 overflow-hidden">
           <Routes>
             <Route path="/teacher" element={<TeacherAssistant appControls={appControls} />} />
             <Route path="/student" element={<StudentAssistant appControls={appControls} />} />

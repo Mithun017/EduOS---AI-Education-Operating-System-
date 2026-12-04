@@ -373,3 +373,180 @@ def test_all_four_canvas_ai_tools_return_clean_structured_responses(monkeypatch)
     assert do_res.json()["plottable_expression"] == "x^2"
     assert do_res.json()["plot_title"] == "y = x² (Parabolic Graph)"
     assert "**" not in do_res.json()["answer"]
+
+
+def test_ask_about_canvas_draws_logic_gate_circuit_from_truth_table(monkeypatch):
+    async def fake_stream(self, request):
+        # Simulate LLM returning only prose explanation with empty drawing_elements for a truth table
+        payload = {
+            "answer": "Based on the truth table A B ^ C, C is 1 only when A=1 and B=1. This represents an AND gate.",
+            "board_summary": "Handwritten truth table A B ^ C showing AND logic.",
+            "key_points": ["Inputs A and B", "Output C = A · B"],
+            "follow_up_suggestions": ["Draw OR gate circuit"],
+            "drawing_elements": [],
+        }
+        yield AIChunk(text=json.dumps(payload), provider_name="nvidia_nim")
+        yield AIChunk(text="", is_final=True, provider_name="nvidia_nim")
+
+    monkeypatch.setattr(AIOrchestrator, "generate_stream", fake_stream)
+
+    res = client.post(
+        "/api/v1/canvas/ask-about-canvas",
+        json={"question": "create me a logic gate", "role": "teacher", "image_base64": "ZmFrZQ=="},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    elements = body["drawing_elements"]
+    assert len(elements) >= 6
+    gate_nodes = [e for e in elements if e["kind"] == "logic_gate"]
+    assert len(gate_nodes) == 1
+    assert gate_nodes[0]["gate"] == "AND"
+    assert gate_nodes[0]["inputs"] == ["A", "B"]
+    assert "AND" in (body["drawing_title"] or "")
+
+    # Also test Half Adder multi-gate circuit
+    res_ha = client.post(
+        "/api/v1/canvas/ask-about-canvas",
+        json={"question": "draw a half adder circuit diagram", "role": "teacher"},
+    )
+    assert res_ha.status_code == 200
+    ha_gates = [e["gate"] for e in res_ha.json()["drawing_elements"] if e["kind"] == "logic_gate"]
+    assert "XOR" in ha_gates and "AND" in ha_gates
+
+
+def test_ask_about_canvas_deduplicates_colliding_gate_labels_and_lines(monkeypatch):
+    async def fake_stream(self, request):
+        # Simulate LLM returning colliding Input A / Output Y texts and stray lines around a single logic_gate
+        payload = {
+            "answer": "Created a 3-input AND gate diagram.",
+            "board_summary": "Inputs A, B, C on whiteboard.",
+            "key_points": ["3-input AND gate"],
+            "follow_up_suggestions": ["Convert to OR gate"],
+            "drawing_title": "3-Input AND Gate",
+            "drawing_elements": [
+                {"kind": "logic_gate", "gate": "AND", "x": 180, "y": 90, "w": 150, "h": 110, "inputs": ["A", "B", "C"], "output": "Y"},
+                {"kind": "text", "x": 40, "y": 90, "text": "Input A"},
+                {"kind": "text", "x": 420, "y": 145, "text": "Output Y"},
+                {"kind": "line", "x1": 90, "y1": 100, "x2": 180, "y2": 100},
+            ],
+        }
+        yield AIChunk(text=json.dumps(payload), provider_name="nvidia_nim")
+        yield AIChunk(text="", is_final=True, provider_name="nvidia_nim")
+
+    monkeypatch.setattr(AIOrchestrator, "generate_stream", fake_stream)
+
+    res = client.post(
+        "/api/v1/canvas/ask-about-canvas",
+        json={"question": "create me a logic gate", "role": "teacher", "image_base64": "ZmFrZQ=="},
+    )
+    assert res.status_code == 200
+    elements = res.json()["drawing_elements"]
+    texts = [e.get("text", "") for e in elements if e["kind"] == "text"]
+    assert "Input A" not in texts
+    assert "Output Y" not in texts
+    assert any(e["kind"] == "logic_gate" and e["inputs"] == ["A", "B", "C"] for e in elements)
+    assert any(e["kind"] == "text" and e.get("align") == "center" for e in elements)
+
+
+def test_ask_about_canvas_stage1_analyzes_board_before_generating_and_guards_empty_board(monkeypatch):
+    call_count = {"n": 0}
+
+    async def fake_stream(self, request):
+        call_count["n"] += 1
+        sys_prompt = (request.system_prompt or "").lower()
+        if "precision whiteboard inspection engine" in sys_prompt:
+            payload = {
+                "transcribed_content": "A B ^ C\n0 1 0\n1 0 0\n1 1 1",
+                "content_summary": "2-input AND truth table with inputs A, B and output C",
+                "detected_inputs": ["A", "B"],
+                "detected_output": "C",
+                "detected_gate": "AND",
+            }
+        else:
+            # Verify Stage-1 verified board analysis was injected into Stage-2 prompt!
+            assert "Verified Board Transcription" in request.messages[0].content
+            payload = {
+                "answer": "Your truth table represents a 2-input AND gate where C = A · B.",
+                "board_summary": "2-input AND truth table (A, B -> C).",
+                "key_points": ["Inputs A and B", "Output C = A · B"],
+                "follow_up_suggestions": ["Convert to NAND gate"],
+                "drawing_title": "2-Input AND Logic Gate",
+                "drawing_elements": [
+                    {"kind": "logic_gate", "gate": "AND", "x": 115, "y": 85, "w": 160, "h": 100, "inputs": ["A", "B", "C"], "output": "Y"}
+                ],
+            }
+        yield AIChunk(text=json.dumps(payload), provider_name="nvidia_nim")
+        yield AIChunk(text="", is_final=True, provider_name="nvidia_nim")
+
+    monkeypatch.setattr(AIOrchestrator, "generate_stream", fake_stream)
+
+    res = client.post(
+        "/api/v1/canvas/ask-about-canvas",
+        json={"question": "create me a logic gate for this", "role": "teacher", "image_base64": "ZmFrZQ=="},
+    )
+    assert res.status_code == 200
+    assert call_count["n"] == 2
+    elements = res.json()["drawing_elements"]
+    gate = next(e for e in elements if e["kind"] == "logic_gate")
+    assert gate["inputs"] == ["A", "B"]
+    assert gate["output"] == "C"
+
+    # Empty board + vague reference "for this" must NOT hallucinate or draw on canvas
+    empty_res = client.post(
+        "/api/v1/canvas/ask-about-canvas",
+        json={"question": "create me a logic gate for this", "role": "teacher"},
+    )
+    assert empty_res.status_code == 200
+    assert empty_res.json()["analyzed_canvas"] is False
+    assert empty_res.json()["drawing_elements"] == []
+    assert "empty" in empty_res.json()["answer"].lower()
+
+
+def test_ask_about_canvas_does_not_overperform_or_invent_extra_truth_table_rows(monkeypatch):
+    async def fake_stream(self, request):
+        sys_prompt = (request.system_prompt or "").lower()
+        if "precision whiteboard inspection engine" in sys_prompt:
+            payload = {
+                "transcribed_content": "A B ^ C\n0 1 0\n1 0 0\n1 1 1",
+                "content_summary": "2-input AND truth table with 3 rows",
+                "detected_inputs": ["A", "B"],
+                "detected_output": "C",
+                "detected_gate": "AND",
+                "detected_rows": [["0", "1", "0"], ["1", "0", "0"], ["1", "1", "1"]],
+            }
+        else:
+            payload = {
+                "answer": "Here is the 2-input AND gate matching your 3-row table.",
+                "board_summary": "A B ^ C (3 rows)",
+                "key_points": ["Inputs A, B; Output C"],
+                "follow_up_suggestions": [],
+                "drawing_title": "2-Input AND Logic Gate",
+                "drawing_elements": [
+                    {"kind": "logic_gate", "gate": "AND", "x": 115, "y": 85, "w": 160, "h": 100, "inputs": ["A", "B"], "output": "C"}
+                ],
+            }
+        yield AIChunk(text=json.dumps(payload), provider_name="nvidia_nim")
+        yield AIChunk(text="", is_final=True, provider_name="nvidia_nim")
+
+    monkeypatch.setattr(AIOrchestrator, "generate_stream", fake_stream)
+
+    # 1. User ONLY asked "logic gate for this" -> no truth table rect added
+    gate_only = client.post(
+        "/api/v1/canvas/ask-about-canvas",
+        json={"question": "logic gate for this", "role": "teacher", "image_base64": "ZmFrZQ=="},
+    )
+    assert gate_only.status_code == 200
+    elems_only = gate_only.json()["drawing_elements"]
+    assert any(e["kind"] == "logic_gate" and e["inputs"] == ["A", "B"] for e in elems_only)
+    assert not any(e["kind"] == "rect" for e in elems_only)
+
+    # 2. User explicitly asked for "logic gate and truth table" -> keep ONLY the 3 rows from board, NOT 4
+    with_table = client.post(
+        "/api/v1/canvas/ask-about-canvas",
+        json={"question": "draw logic gate and truth table for this", "role": "teacher", "image_base64": "ZmFrZQ=="},
+    )
+    assert with_table.status_code == 200
+    elems_tbl = with_table.json()["drawing_elements"]
+    rect = next(e for e in elems_tbl if e["kind"] == "rect")
+    # 3 rows -> height = 36 + 3*36 = 144 (NOT 180 for 4 rows)
+    assert rect["h"] == 144
