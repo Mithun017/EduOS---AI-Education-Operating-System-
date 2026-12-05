@@ -456,8 +456,8 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
               {([
                 {
                   id: 'plot' as const,
-                  title: 'Plot Math',
-                  desc: 'Equation & curve plotting',
+                  title: 'Math Assist',
+                  desc: 'Solve, prompt & plot (2D / 3D)',
                   icon: BarChart2,
                   onFullPage: onRecognize,
                 },
@@ -471,7 +471,7 @@ export const ShapeToolbar: React.FC<ShapeToolbarProps> = ({
                 {
                   id: 'web_search' as const,
                   title: 'Web Search',
-                  desc: 'Grounded Tavily web search',
+                  desc: 'Grounded web search',
                   icon: Globe,
                   onFullPage: onWebSearch,
                 },

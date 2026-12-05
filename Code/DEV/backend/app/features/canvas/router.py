@@ -28,6 +28,20 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/canvas", tags=["Canvas & Drawing System"])
 
+_canvas_save_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _get_canvas_save_lock(session_id: str) -> asyncio.Lock:
+    lock = _canvas_save_locks.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _canvas_save_locks[session_id] = lock
+    return lock
+
+
+def _scoped_canvas_object_id(session_id: str, obj_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_OID, f"{session_id}:{obj_id}"))
+
 
 def _resolve_telemetry_teacher_email(
     token_payload: Optional[dict],
@@ -201,88 +215,131 @@ async def save_canvas_objects(
     token_payload: dict = Depends(get_current_token_payload)
 ):
     institution_id = tenant_id
-    # Verify session access
-    session_query = select(CanvasSession).where(
-        CanvasSession.id == session_id,
-        CanvasSession.institution_id == institution_id
-    )
-    session_result = await db.execute(session_query)
-    session_obj = session_result.scalar_one_or_none()
-    if not session_obj:
-        # Auto-create session if missing to ensure seamless auto-saving
-        session_obj = CanvasSession(
-            id=session_id,
-            institution_id=institution_id,
-            topic_id="dynamic-ai-scope",
-            owner_user_id=token_payload.get("sub", "teacher")
+    async with _get_canvas_save_lock(session_id):
+        # Verify session access
+        session_query = select(CanvasSession).where(
+            CanvasSession.id == session_id,
+            CanvasSession.institution_id == institution_id
         )
-        db.add(session_obj)
+        session_result = await db.execute(session_query)
+        session_obj = session_result.scalar_one_or_none()
+        if not session_obj:
+            # Auto-create session if missing to ensure seamless auto-saving
+            session_obj = CanvasSession(
+                id=session_id,
+                institution_id=institution_id,
+                topic_id="dynamic-ai-scope",
+                owner_user_id=token_payload.get("sub", "teacher")
+            )
+            db.add(session_obj)
+            try:
+                await db.commit()
+            except Exception:
+                await db.rollback()
+
+        # Deduplicate payload objects by ID (keeping latest state per ID)
+        unique_payload_objects = {}
+        for obj_data in payload.objects:
+            unique_payload_objects[obj_data.id] = obj_data
+
+        # Fetch existing objects for this session
+        existing_query = select(CanvasObject).where(CanvasObject.canvas_session_id == session_id)
+        existing_result = await db.execute(existing_query)
+        existing_map = {o.id: o for o in existing_result.scalars().all()}
+
+        # Resolve per-object DB primary key safely so IDs borrowed from another session/localStorage
+        # never fail with UniqueViolationError on canvas_objects_pkey.
+        candidate_new_ids: list[str] = []
+        pre_resolved: dict[str, str] = {}
+        for obj_id in unique_payload_objects:
+            if obj_id in existing_map:
+                pre_resolved[obj_id] = obj_id
+            else:
+                scoped_id = _scoped_canvas_object_id(session_id, obj_id)
+                if scoped_id in existing_map:
+                    pre_resolved[obj_id] = scoped_id
+                else:
+                    candidate_new_ids.append(obj_id)
+
+        conflicting_ids: set[str] = set()
+        if candidate_new_ids:
+            conf_res = await db.execute(
+                select(CanvasObject.id).where(
+                    CanvasObject.id.in_(candidate_new_ids),
+                    CanvasObject.canvas_session_id != session_id,
+                )
+            )
+            conflicting_ids = set(conf_res.scalars().all())
+
+        resolved_entries: list[tuple[str, Any]] = []
+        target_db_ids: set[str] = set()
+        for obj_id, obj_data in unique_payload_objects.items():
+            db_id = pre_resolved.get(obj_id)
+            if not db_id:
+                db_id = _scoped_canvas_object_id(session_id, obj_id) if obj_id in conflicting_ids else obj_id
+            while db_id in target_db_ids:
+                db_id = _scoped_canvas_object_id(session_id, f"{db_id}:{len(target_db_ids)}")
+            target_db_ids.add(db_id)
+            resolved_entries.append((db_id, obj_data))
+
+        # Remove objects no longer in payload
+        for oid, obj in list(existing_map.items()):
+            if oid not in target_db_ids:
+                await db.delete(obj)
+
+        # Upsert objects safely
+        for db_id, obj_data in resolved_entries:
+            if db_id in existing_map:
+                o = existing_map[db_id]
+                o.type = obj_data.type
+                o.geometry_json = obj_data.geometry_json
+                o.style_json = obj_data.style_json
+                o.recognized_as = obj_data.recognized_as
+                o.order_index = obj_data.order_index
+            else:
+                o = CanvasObject(
+                    id=db_id,
+                    canvas_session_id=session_id,
+                    type=obj_data.type,
+                    geometry_json=obj_data.geometry_json,
+                    style_json=obj_data.style_json,
+                    recognized_as=obj_data.recognized_as,
+                    order_index=obj_data.order_index
+                )
+                db.add(o)
+                existing_map[db_id] = o
+
         try:
             await db.commit()
-        except Exception:
+        except IntegrityError:
             await db.rollback()
+            # Fallback: clear only this session's objects and re-check cross-session PK conflicts
+            await db.execute(delete(CanvasObject).where(CanvasObject.canvas_session_id == session_id))
+            all_ids = [db_id for db_id, _ in resolved_entries]
+            taken_ids: set[str] = set()
+            if all_ids:
+                taken_res = await db.execute(select(CanvasObject.id).where(CanvasObject.id.in_(all_ids)))
+                taken_ids = set(taken_res.scalars().all())
+            used_fallback_ids: set[str] = set()
+            for db_id, obj_data in resolved_entries:
+                final_id = _scoped_canvas_object_id(session_id, db_id) if db_id in taken_ids else db_id
+                while final_id in used_fallback_ids or final_id in taken_ids:
+                    final_id = _scoped_canvas_object_id(session_id, f"{final_id}:retry")
+                used_fallback_ids.add(final_id)
+                db.add(
+                    CanvasObject(
+                        id=final_id,
+                        canvas_session_id=session_id,
+                        type=obj_data.type,
+                        geometry_json=obj_data.geometry_json,
+                        style_json=obj_data.style_json,
+                        recognized_as=obj_data.recognized_as,
+                        order_index=obj_data.order_index
+                    )
+                )
+            await db.commit()
 
-    # Deduplicate payload objects by ID (keeping latest state per ID)
-    unique_payload_objects = {}
-    for obj_data in payload.objects:
-        unique_payload_objects[obj_data.id] = obj_data
-
-    payload_ids = set(unique_payload_objects.keys())
-
-    # Fetch existing objects
-    existing_query = select(CanvasObject).where(CanvasObject.canvas_session_id == session_id)
-    existing_result = await db.execute(existing_query)
-    existing_map = {o.id: o for o in existing_result.scalars().all()}
-
-    # Remove objects no longer in payload
-    for oid, obj in list(existing_map.items()):
-        if oid not in payload_ids:
-            await db.delete(obj)
-
-    # Upsert objects safely
-    for obj_id, obj_data in unique_payload_objects.items():
-        if obj_id in existing_map:
-            # Update existing
-            o = existing_map[obj_id]
-            o.type = obj_data.type
-            o.geometry_json = obj_data.geometry_json
-            o.style_json = obj_data.style_json
-            o.recognized_as = obj_data.recognized_as
-            o.order_index = obj_data.order_index
-        else:
-            # Create new
-            o = CanvasObject(
-                id=obj_id,
-                canvas_session_id=session_id,
-                type=obj_data.type,
-                geometry_json=obj_data.geometry_json,
-                style_json=obj_data.style_json,
-                recognized_as=obj_data.recognized_as,
-                order_index=obj_data.order_index
-            )
-            db.add(o)
-            existing_map[obj_id] = o
-
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        # Fallback: re-sync all session objects cleanly
-        await db.execute(delete(CanvasObject).where(CanvasObject.canvas_session_id == session_id))
-        for obj_id, obj_data in unique_payload_objects.items():
-            o = CanvasObject(
-                id=obj_id,
-                canvas_session_id=session_id,
-                type=obj_data.type,
-                geometry_json=obj_data.geometry_json,
-                style_json=obj_data.style_json,
-                recognized_as=obj_data.recognized_as,
-                order_index=obj_data.order_index
-            )
-            db.add(o)
-        await db.commit()
-
-    return {"status": "success", "saved_count": len(unique_payload_objects)}
+        return {"status": "success", "saved_count": len(resolved_entries)}
 
 def analyze_canvas_strokes(strokes_data: List[Dict[str, Any]]) -> Optional[str]:
     """
@@ -664,31 +721,33 @@ _ALLOWED_BIN_OPS = {
 }
 
 
-def _eval_math_ast(node: ast.AST, x_val: float) -> float:
+def _eval_math_ast(node: ast.AST, x_val: float, y_val: float = 0.0) -> float:
     if isinstance(node, ast.Expression):
-        return _eval_math_ast(node.body, x_val)
+        return _eval_math_ast(node.body, x_val, y_val)
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
         return float(node.value)
     if isinstance(node, ast.Name):
         ident = node.id.lower()
         if ident == "x":
             return float(x_val)
+        if ident == "y":
+            return float(y_val)
         if ident in _SAFE_MATH_CONSTS:
             return _SAFE_MATH_CONSTS[ident]
         raise ValueError(f"Unsupported identifier: {node.id}")
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        val = _eval_math_ast(node.operand, x_val)
+        val = _eval_math_ast(node.operand, x_val, y_val)
         return val if isinstance(node.op, ast.UAdd) else -val
     if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BIN_OPS:
-        left = _eval_math_ast(node.left, x_val)
-        right = _eval_math_ast(node.right, x_val)
+        left = _eval_math_ast(node.left, x_val, y_val)
+        right = _eval_math_ast(node.right, x_val, y_val)
         if isinstance(node.op, ast.Pow) and abs(right) > 100:
             raise ValueError("Exponent out of bounds")
         return float(_ALLOWED_BIN_OPS[type(node.op)](left, right))
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         fn = _SAFE_MATH_FUNCS.get(node.func.id.lower())
         if fn and len(node.args) == 1 and not node.keywords:
-            return float(fn(_eval_math_ast(node.args[0], x_val)))
+            return float(fn(_eval_math_ast(node.args[0], x_val, y_val)))
         raise ValueError(f"Unsupported function: {node.func.id}")
     raise ValueError("Unsupported math syntax")
 
@@ -698,8 +757,8 @@ def _prepare_plottable_expression(formula_text: str) -> str:
     if "=" in raw:
         parts = raw.split("=")
         lhs = parts[0].strip().lower()
-        if lhs not in ("y", "f(x)", "g(x)", "h(x)"):
-            raise ValueError("Equation must express y or f(x) in terms of x")
+        if lhs not in ("y", "z", "f(x)", "g(x)", "h(x)", "f(x,y)", "f(x, y)"):
+            raise ValueError("Equation must express y, z, or f(x) in terms of x (or x, y)")
         raw = parts[-1].strip()
     # Normalize ^ power and implicit multiplication like 2x -> 2*x or 2(x+1) -> 2*(x+1)
     normalized = raw.replace("^", "**")
@@ -941,7 +1000,7 @@ async def canvas_visualize_concept(
         "Return ONLY raw valid JSON with exactly these keys:\n"
         "- 'recognized_text': Exact transcription of what is written/drawn on the canvas\n"
         "- 'concept_title': Clean, specific title reflecting the exact content (e.g. 'Equality & Equivalence (A = B)' or 'Photosynthesis')\n"
-        "- 'definition': 1-2 sentence crystal-clear, student-friendly explanation tailored to what was written/drawn\n"
+        "- 'definition': 1-2 sentence crystal-clear, intuitive explanation tailored to what was written/drawn\n"
         "- 'real_world_analogy': Memorable, intuitive real-world analogy starting with 'Analogy: ...'\n"
         "- 'components': List of exactly 3 structural components specific to this concept, each with:\n"
         "    - 'name': Component or phase title\n"
@@ -952,7 +1011,7 @@ async def canvas_visualize_concept(
     if payload.image_base64:
         prompt = (
             f"Analyze the attached whiteboard image directly (hint text if any: '{topic}'). "
-            "Read whatever the human wrote or drew and create a tailored student-friendly visual breakdown card."
+            "Read whatever the human wrote or drew and create a tailored, easy-to-understand visual breakdown card."
         )
         req = AIRequest(
             messages=[AIMessage(role="user", content=prompt, image_base64=payload.image_base64)],
@@ -964,7 +1023,7 @@ async def canvas_visualize_concept(
             disable_thinking=True,
         )
     else:
-        prompt = f"Analyze definition, practical intuition, and create a student-friendly visual breakdown card for: '{topic}'"
+        prompt = f"Analyze definition, practical intuition, and create a clear visual breakdown card for: '{topic}'"
         req = AIRequest(
             messages=[AIMessage(role="user", content=prompt)],
             system_prompt=system_prompt,
@@ -1866,7 +1925,7 @@ async def ask_about_canvas(
         '  "board_summary": "1 short sentence describing what is currently on the whiteboard (or null if canvas is empty)",\n'
         '  "key_points": ["Up to 3 concise takeaway points"],\n'
         '  "follow_up_suggestions": ["Up to 3 short follow-up actions the user can tap next"],\n'
-        '  "plottable_expression": "ONLY if the user asks to plot/graph a curve/function, provide a valid right-hand-side math expression of y = f(x) in mathjs syntax using variable x (e.g. \'x^2\', \'sin(x)\', \'2*x + 1\'); otherwise null",\n'
+        '  "plottable_expression": "ONLY if the user asks to plot/graph OR solves a plottable equation/curve/surface, provide a valid expression in mathjs syntax: e.g. \'x^2\', \'sin(x)\', \'2*x + 1\' for 2D (y=f(x)) or \'x^2 + y^2\', \'sin(x)*cos(y)\' for 3D (z=f(x,y)); otherwise null",\n'
         '  "plot_title": "Short title for the plotted curve if plottable_expression is non-null (e.g. \'y = x² (Parabolic Graph)\'), otherwise null",\n'
         '  "drawing_title": "Short title of the diagram/circuit if drawing on canvas, otherwise null",\n'
         '  "drawing_elements": []\n'

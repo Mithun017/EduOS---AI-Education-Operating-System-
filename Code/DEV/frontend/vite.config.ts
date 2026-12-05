@@ -1,5 +1,8 @@
+import http from 'node:http'
 import { createLogger, defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+
+const noKeepAliveAgent = new http.Agent({ keepAlive: false })
 
 const baseLogger = createLogger()
 let lastBackendNoticeAt = 0
@@ -27,8 +30,18 @@ const customLogger = {
 const createHttpProxyErrorHandler = () => (proxy: any) => {
   proxy.on('error', (err: any, _req: any, res: any) => {
     if (res && !res.headersSent && typeof res.writeHead === 'function') {
-      res.writeHead(503, { 'Content-Type': 'application/json' })
+      res.writeHead(503, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+      })
       res.end(JSON.stringify({ error: 'Backend starting up', code: err?.code }))
+    }
+  })
+  proxy.on('proxyRes', (proxyRes: any) => {
+    proxyRes.headers['cache-control'] = 'no-store'
+    if (proxyRes.statusCode === 410 && proxyRes.headers['chroma-trace-id']) {
+      proxyRes.statusCode = 503
+      proxyRes.statusMessage = 'Service Unavailable'
     }
   })
 }
@@ -48,6 +61,7 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        agent: noKeepAliveAgent,
         timeout: 120000,
         proxyTimeout: 120000,
         configure: createHttpProxyErrorHandler(),
@@ -67,6 +81,7 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        agent: noKeepAliveAgent,
         timeout: 120000,
         proxyTimeout: 120000,
         configure: createHttpProxyErrorHandler(),

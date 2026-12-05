@@ -12,7 +12,7 @@ import { DocumentCanvasModal } from './DocumentCanvasModal';
 import type { DocumentAnnotationData } from './DocumentCanvasModal';
 import { fetchCanvasSession, saveCanvasObjects, recognizeFormula, searchWebForSelection, visualizeConceptForSelection, askAboutCanvas, sendCanvasHeartbeat } from '../../lib/api';
 import type { CanvasObject, RecognizeFormulaResult, CanvasDrawingElement } from '../../lib/api';
-import { ChartCard } from '../teacher-assistant/ResponseRenderers';
+import { MathGraphRenderer, normalizeMathExpr } from './MathGraphRenderer';
 
 interface Point {
   x: number;
@@ -65,39 +65,23 @@ const buildPlotCardFromExpression = (
   displayTitle: string,
   x: number,
   y: number,
-  orderIndex: number
+  orderIndex: number,
+  preferredMode?: '2d' | '3d'
 ): CanvasObject | null => {
   const cleaned = rawExpr.trim();
   if (!cleaned) return null;
 
-  let candidate = cleaned;
-  const parts = candidate.split('=');
-  if (parts.length > 1) {
-    const lhs = parts[0].trim().toLowerCase();
-    const rhs = parts[parts.length - 1].trim();
-    if (lhs === 'y' || lhs === 'f(x)') {
-      candidate = rhs;
-    } else if (parts.length > 1) {
-      return null;
-    }
-  }
-
-  const mathExpr = candidate
-    .replace(/²/g, '^2')
-    .replace(/³/g, '^3')
-    .replace(/×/g, '*')
-    .replace(/÷/g, '/')
-    .replace(/−/g, '-')
-    .replace(/(\d+)([a-zA-Z])/g, '$1*$2')
-    .trim();
-
+  const { expr: mathExpr, usesY, lhs } = normalizeMathExpr(cleaned);
   if (!mathExpr) return null;
+
+  const allowedLhs = !cleaned.includes('=') || lhs === 'y' || lhs === 'z' || lhs === 'f(x)' || lhs === 'g(x)' || lhs === 'h(x)' || lhs === 'f(x,y)' || lhs === 'f(x, y)';
+  if (!allowedLhs) return null;
 
   const series: number[] = [];
   const labels: string[] = [];
   for (let vx = -8; vx <= 8; vx += 0.5) {
     try {
-      const result = math.evaluate(mathExpr, { x: vx });
+      const result = math.evaluate(mathExpr, { x: vx, y: 0 });
       if (typeof result === 'number' && Number.isFinite(result)) {
         series.push(Number(result.toFixed(4)));
         labels.push(vx.toString());
@@ -107,23 +91,126 @@ const buildPlotCardFromExpression = (
     }
   }
 
-  if (series.length < 2) return null;
+  if (series.length < 2 && !usesY && preferredMode !== '3d') return null;
 
   return {
     id: `obj-${crypto.randomUUID()}`,
     type: 'formula',
     geometry_json: JSON.stringify({
       formula_text: sanitizeAiText(displayTitle) || cleaned,
+      math_expr: cleaned,
+      graph_mode: preferredMode || (usesY ? '3d' : '2d'),
       chart_type: 'line',
       labels,
       series,
       x,
       y,
-      w: 520,
-      h: 360,
+      w: 540,
+      h: 400,
     }),
     order_index: orderIndex,
   };
+};
+
+const wrapSolutionLines = (rawText: string, maxChars = 60): string[] => {
+  const blocks = (rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const out: string[] = [];
+  for (const block of blocks) {
+    if (block.length <= maxChars) {
+      out.push(block);
+      continue;
+    }
+    const words = block.split(/\s+/);
+    let line = '';
+    for (const w of words) {
+      if (!line) {
+        line = w;
+      } else if (line.length + 1 + w.length <= maxChars) {
+        line += ` ${w}`;
+      } else {
+        out.push(line);
+        line = w;
+      }
+    }
+    if (line) out.push(line);
+  }
+  return out.slice(0, 18);
+};
+
+const buildMathSolutionBoardObjects = (
+  heading: string,
+  answerText: string,
+  targetBox: { x: number; y: number; w: number; h: number },
+  startOrderIndex: number,
+  color: string
+): CanvasObject[] => {
+  const lines = wrapSolutionLines(answerText, 58);
+  const boxW = Math.max(targetBox.w, 480);
+  const lineH = 24;
+  const boxH = Math.max(220, 74 + lines.length * lineH + 22);
+  const x = targetBox.x;
+  const y = targetBox.y;
+  const styleJson = JSON.stringify({ color, width: 2, source: 'ai' });
+
+  const out: CanvasObject[] = [
+    {
+      id: `obj-${crypto.randomUUID()}`,
+      type: 'shape',
+      recognized_as: 'rectangle',
+      geometry_json: JSON.stringify({ x, y, w: boxW, h: boxH }),
+      style_json: styleJson,
+      order_index: startOrderIndex,
+    },
+    {
+      id: `obj-${crypto.randomUUID()}`,
+      type: 'text',
+      geometry_json: JSON.stringify({
+        x: x + 18,
+        y: y + 32,
+        w: boxW - 36,
+        h: 24,
+        text: heading.slice(0, 68),
+        fontSize: 16,
+      }),
+      style_json: JSON.stringify({ color: '#38BDF8', width: 2, source: 'ai' }),
+      order_index: startOrderIndex + 1,
+    },
+    {
+      id: `obj-${crypto.randomUUID()}`,
+      type: 'shape',
+      recognized_as: 'line',
+      geometry_json: JSON.stringify({ x1: x + 14, y1: y + 46, x2: x + boxW - 14, y2: y + 46 }),
+      style_json: JSON.stringify({ color: '#38BDF8', width: 1.5, source: 'ai' }),
+      order_index: startOrderIndex + 2,
+    },
+  ];
+
+  lines.forEach((line, idx) => {
+    const isFinal = /^(final\s*)?answer\s*[:=]/i.test(line) || /^result\s*[:=]/i.test(line);
+    out.push({
+      id: `obj-${crypto.randomUUID()}`,
+      type: 'text',
+      geometry_json: JSON.stringify({
+        x: x + 20,
+        y: y + 72 + idx * lineH,
+        w: boxW - 40,
+        h: lineH,
+        text: line,
+        fontSize: isFinal ? 15 : 14,
+      }),
+      style_json: JSON.stringify({
+        color: isFinal ? '#34D399' : color,
+        width: 2,
+        source: 'ai',
+      }),
+      order_index: startOrderIndex + 3 + idx,
+    });
+  });
+
+  return out;
 };
 
 const scaleSvgPathD = (d: string, scale: number, ox: number, oy: number): string => {
@@ -360,9 +447,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   const [currentPoints, setCurrentPoints] = useState<Point[]>([]);
   const [snapToGrid, setSnapToGrid] = useState(false);
 
-  // Floating Card Dragging State
+  // Floating Card Dragging State & Card-Attached Annotations
   const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragCardPrevPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragAttachedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!pendingBoardObject) return;
@@ -499,10 +588,149 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     scrollAnimRef.current = requestAnimationFrame(step);
   }, [setClampedScrollY]);
 
+  const getCardBoundsForObject = (obj: CanvasObject): { x: number; y: number; w: number; h: number } | null => {
+    if (obj.type !== 'formula' && obj.type !== 'image' && obj.type !== 'document') return null;
+    try {
+      const geom = JSON.parse(obj.geometry_json);
+      if (geom.is_minimized) return null;
+      const maxVpW = Math.max(300, (viewportWidth || 1200) - 30);
+      if (obj.type === 'formula') {
+        const w = Math.min(Math.max(geom.w || 540, 300), maxVpW);
+        const h = Math.max(geom.h || 420, 380);
+        return { x: geom.x ?? 120, y: geom.y ?? 60, w, h };
+      }
+      if (obj.type === 'image') {
+        const isMax = !!geom.is_maximized;
+        const w = Math.min(geom.w || (isMax ? 800 : 500), maxVpW);
+        const h = (geom.h || (isMax ? 540 : 350)) + 38;
+        return { x: geom.x ?? 80, y: geom.y ?? 60, w, h };
+      }
+      const isMax = !!geom.is_maximized;
+      const w = Math.min(geom.w || (isMax ? 880 : 580), maxVpW);
+      const h = geom.h || (isMax ? 620 : 420);
+      return { x: geom.x ?? 80, y: geom.y ?? 60, w, h };
+    } catch {
+      return null;
+    }
+  };
+
+  const findCardAtPoint = (pt: Point, candidateObjs: CanvasObject[]): string | null => {
+    for (let i = candidateObjs.length - 1; i >= 0; i--) {
+      const card = candidateObjs[i];
+      const b = getCardBoundsForObject(card);
+      if (!b) continue;
+      if (pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h) {
+        return card.id;
+      }
+    }
+    return null;
+  };
+
+  const getAnnotationAnchor = (obj: CanvasObject): Point | null => {
+    try {
+      const g = JSON.parse(obj.geometry_json);
+      if (obj.type === 'stroke' && Array.isArray(g) && g.length > 0) {
+        let sx = 0, sy = 0, cnt = 0;
+        for (const p of g) {
+          if (p && typeof p.x === 'number' && typeof p.y === 'number') {
+            sx += p.x;
+            sy += p.y;
+            cnt += 1;
+          }
+        }
+        return cnt > 0 ? { x: sx / cnt, y: sy / cnt } : null;
+      }
+      if (obj.type === 'shape') {
+        if (obj.recognized_as === 'circle' && g.cx !== undefined) return { x: g.cx, y: g.cy };
+        if ((obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') && g.x !== undefined) {
+          return { x: g.x + (g.w || 0) / 2, y: g.y + (g.h || 0) / 2 };
+        }
+        if ((obj.recognized_as === 'line' || obj.recognized_as === 'arrow') && g.x1 !== undefined) {
+          return { x: (g.x1 + g.x2) / 2, y: (g.y1 + g.y2) / 2 };
+        }
+        if (obj.recognized_as === 'path' && g.x !== undefined) {
+          return { x: g.x + (g.w || 100) / 2, y: g.y + (g.h || 80) / 2 };
+        }
+      }
+      if (obj.type === 'text' && g.x !== undefined && g.y !== undefined) {
+        return { x: g.x, y: g.y };
+      }
+    } catch { }
+    return null;
+  };
+
+  const shiftAnnotationByDelta = (obj: CanvasObject, dx: number, dy: number): CanvasObject => {
+    if (dx === 0 && dy === 0) return obj;
+    try {
+      const g = JSON.parse(obj.geometry_json);
+      if (obj.type === 'stroke' && Array.isArray(g)) {
+        const shifted = g.map((p: Point) =>
+          p && typeof p.x === 'number' && typeof p.y === 'number'
+            ? { ...p, x: Math.round((p.x + dx) * 10) / 10, y: Math.round((p.y + dy) * 10) / 10 }
+            : p
+        );
+        return { ...obj, geometry_json: JSON.stringify(shifted) };
+      }
+      if (obj.type === 'shape') {
+        if (obj.recognized_as === 'circle' && g.cx !== undefined) {
+          return { ...obj, geometry_json: JSON.stringify({ ...g, cx: g.cx + dx, cy: g.cy + dy }) };
+        }
+        if ((obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') && g.x !== undefined) {
+          return { ...obj, geometry_json: JSON.stringify({ ...g, x: g.x + dx, y: g.y + dy }) };
+        }
+        if ((obj.recognized_as === 'line' || obj.recognized_as === 'arrow') && g.x1 !== undefined) {
+          return {
+            ...obj,
+            geometry_json: JSON.stringify({ ...g, x1: g.x1 + dx, y1: g.y1 + dy, x2: g.x2 + dx, y2: g.y2 + dy }),
+          };
+        }
+        if (obj.recognized_as === 'path' && typeof g.d === 'string') {
+          return {
+            ...obj,
+            geometry_json: JSON.stringify({
+              ...g,
+              x: (g.x ?? 0) + dx,
+              y: (g.y ?? 0) + dy,
+              d: scaleSvgPathD(g.d, 1, dx, dy),
+            }),
+          };
+        }
+      }
+      if (obj.type === 'text' && g.x !== undefined && g.y !== undefined) {
+        return { ...obj, geometry_json: JSON.stringify({ ...g, x: g.x + dx, y: g.y + dy }) };
+      }
+    } catch { }
+    return obj;
+  };
+
   const handleCardDragStart = (e: React.PointerEvent, objId: string, currentX: number, currentY: number) => {
     e.stopPropagation();
     canvasRef.current?.setPointerCapture(e.pointerId);
     const scale = canvasScaleRef.current || 1;
+    const allObjs = objectsRef.current || objects;
+    const targetCard = allObjs.find((o) => o.id === objId);
+    const cardBox = targetCard ? getCardBoundsForObject(targetCard) : null;
+    const attached = new Set<string>();
+
+    for (const o of allObjs) {
+      if (o.id === objId || o.type === 'formula' || o.type === 'image' || o.type === 'document') continue;
+      let explicitCardId: string | null = null;
+      try {
+        const st = o.style_json ? JSON.parse(o.style_json) : null;
+        if (st?.cardId) explicitCardId = st.cardId;
+      } catch { }
+      if (explicitCardId === objId) {
+        attached.add(o.id);
+      } else if (!explicitCardId && cardBox && targetCard && o.order_index >= targetCard.order_index) {
+        const anchor = getAnnotationAnchor(o);
+        if (anchor && anchor.x >= cardBox.x && anchor.x <= cardBox.x + cardBox.w && anchor.y >= cardBox.y && anchor.y <= cardBox.y + cardBox.h) {
+          attached.add(o.id);
+        }
+      }
+    }
+
+    dragAttachedIdsRef.current = attached;
+    dragCardPrevPosRef.current = { x: Math.round(currentX), y: Math.round(currentY) };
     setDraggingCardId(objId);
     setDragOffset({
       x: e.clientX / scale - currentX,
@@ -538,8 +766,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   } | null>(null);
   const [doInstructionInput, setDoInstructionInput] = useState('');
 
-  // Auto-save debounce timer
+  // Auto-save debounce timer & sequential flush queue
   const saveTimerRef = useRef<any>(null);
+  const saveRetryTimerRef = useRef<any>(null);
+  const saveInFlightRef = useRef(false);
+  const pendingSaveObjectsRef = useRef<CanvasObject[] | null>(null);
 
   // 1. Fetch Canvas Session on mount/topic change (with LocalStorage fallback for seamless F5 reloads)
   useEffect(() => {
@@ -584,7 +815,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           return;
         } catch (err: any) {
           const status = err?.status;
-          const isTransientStartup = !status || status === 502 || status === 503 || status === 504;
+          const isTransientStartup = !status || status === 410 || status === 502 || status === 503 || status === 504;
           if (isTransientStartup && attempt < maxAttempts && !cancelled) {
             await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
             continue;
@@ -890,7 +1121,21 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     };
   }, [selectedTopic?.id, user?.token, user?.role, user?.roomNumber, user?.activeTeacherEmail, user?.email, roomRole, viewMode, roomCode]);
 
-  // 2. Auto-save objects to backend & LocalStorage on changes
+  // 2. Auto-save objects to backend & LocalStorage on changes (serialized to prevent save races)
+  const flushSaveQueue = async (token: string, targetSessionId: string) => {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
+    try {
+      while (pendingSaveObjectsRef.current) {
+        const snapshot = pendingSaveObjectsRef.current;
+        pendingSaveObjectsRef.current = null;
+        await saveCanvasObjects(token, targetSessionId, snapshot);
+      }
+    } finally {
+      saveInFlightRef.current = false;
+    }
+  };
+
   const triggerAutoSave = (updatedObjects: CanvasObject[]) => {
     const activeTopicId = selectedTopic?.id || 'dynamic-ai-scope';
     localStorage.setItem(`eduos-canvas-${activeTopicId}`, JSON.stringify(updatedObjects));
@@ -898,17 +1143,24 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
     }
+    if (saveRetryTimerRef.current) {
+      clearTimeout(saveRetryTimerRef.current);
+      saveRetryTimerRef.current = null;
+    }
 
     if (!user || !sessionId || mockMode) return;
 
+    pendingSaveObjectsRef.current = updatedObjects;
+
     saveTimerRef.current = setTimeout(async () => {
       try {
-        await saveCanvasObjects(user.token, sessionId, updatedObjects);
+        await flushSaveQueue(user.token, sessionId);
       } catch (err) {
         console.warn("Auto-save delayed (saved locally), retrying shortly:", err);
-        setTimeout(async () => {
+        saveRetryTimerRef.current = setTimeout(async () => {
           try {
-            await saveCanvasObjects(user.token, sessionId, objectsRef.current || updatedObjects);
+            pendingSaveObjectsRef.current = objectsRef.current || updatedObjects;
+            await flushSaveQueue(user.token, sessionId);
           } catch {
             // Persisted safely in localStorage; next edit will sync to backend
           }
@@ -1160,19 +1412,30 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
     if (draggingCardId) {
       const scale = canvasScaleRef.current || 1;
-      const newX = Math.max(10, e.clientX / scale - dragOffset.x);
-      const newY = Math.max(10, e.clientY / scale - dragOffset.y);
+      const newX = Math.max(10, Math.round(e.clientX / scale - dragOffset.x));
+      const newY = Math.max(10, Math.round(e.clientY / scale - dragOffset.y));
+      const dx = newX - dragCardPrevPosRef.current.x;
+      const dy = newY - dragCardPrevPosRef.current.y;
+      dragCardPrevPosRef.current = { x: newX, y: newY };
+      const attachedIds = dragAttachedIdsRef.current;
 
-      setObjects(prev => prev.map(o => {
-        if (o.id === draggingCardId) {
-          const geom = JSON.parse(o.geometry_json);
-          return {
-            ...o,
-            geometry_json: JSON.stringify({ ...geom, x: Math.round(newX), y: Math.round(newY) })
-          };
-        }
-        return o;
-      }));
+      setObjects(prev => {
+        const updated = prev.map(o => {
+          if (o.id === draggingCardId) {
+            const geom = JSON.parse(o.geometry_json);
+            return {
+              ...o,
+              geometry_json: JSON.stringify({ ...geom, x: newX, y: newY })
+            };
+          }
+          if (attachedIds.has(o.id)) {
+            return shiftAnnotationByDelta(o, dx, dy);
+          }
+          return o;
+        });
+        objectsRef.current = updated;
+        return updated;
+      });
       return;
     }
 
@@ -1264,7 +1527,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
     if (draggingCardId) {
       setDraggingCardId(null);
-      pushToHistory(objects);
+      dragAttachedIdsRef.current = new Set();
+      pushToHistory(objectsRef.current || objects);
+      return;
     }
 
     if (pendingDrawAreaForDo && cropStart) {
@@ -1347,13 +1612,19 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           shapeName = null;
         }
 
+        const midPt = currentPoints[Math.floor(currentPoints.length / 2)] || currentPoints[0];
+        const attachedCardId =
+          findCardAtPoint(currentPoints[0], objects) ||
+          findCardAtPoint(midPt, objects);
+
         const newObj: CanvasObject = {
           id: `obj-${crypto.randomUUID()}`,
           type: objectType,
           geometry_json: JSON.stringify(geomData),
           style_json: JSON.stringify({
             color: strokeColor,
-            width: strokeWidth
+            width: strokeWidth,
+            ...(attachedCardId ? { cardId: attachedCardId } : {}),
           }),
           recognized_as: shapeName,
           order_index: objects.length
@@ -1683,7 +1954,12 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     };
   }, [objects, selectedObjectIds, setCaptureCanvasSnapshot]);
 
-  // 4. Formula & Handwriting Recognition Handshake (supports full page or cropped area)
+  const mathAssistCtxRef = useRef<{
+    overrideObjs?: CanvasObject[];
+    cropBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+  }>({});
+
+  // 4. Math Assist Recognition Handshake (supports full page or cropped area)
   const handleRecognizeFormula = async (
     overrideObjs?: CanvasObject[],
     cropBounds?: { minX: number; minY: number; maxX: number; maxY: number }
@@ -1694,10 +1970,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       : currentObjs.filter(obj => obj.type === 'stroke' || obj.type === 'shape' || obj.type === 'text');
 
     if (!cropBounds && strokeObjects.length === 0 && currentObjs.length === 0) {
-      setAnalysisError("Write or draw on the whiteboard first before running Plot Math.");
+      setAnalysisError("Write or draw on the whiteboard first before running Math Assist.");
       setTimeout(() => setAnalysisError(null), 4000);
       return;
     }
+    mathAssistCtxRef.current = { overrideObjs, cropBounds };
     setAnalysisError(null);
     setIsRecognizing(true);
 
@@ -1725,8 +2002,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       setRecognizedFormulaText(result.formula_text || result.transcription || "");
       setIsConfirmOpen(true);
     } catch (err: any) {
-      console.error("Formula recognition failed:", err);
-      setAnalysisError(err?.message || "Plot Math failed. Please check the backend connection.");
+      console.error("Math Assist recognition failed:", err);
+      setAnalysisError(err?.message || "Math Assist failed. Please check the backend connection.");
       setTimeout(() => setAnalysisError(null), 5000);
     } finally {
       setIsRecognizing(false);
@@ -2176,20 +2453,101 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     }
   };
 
-  // 7. Confirm Formula / Handwriting Flow (Plots numeric f(x) curves OR creates rich OCR Note Card)
-  const handleConfirmFormula = (finalFormula: string) => {
+  // 7. Confirm Math Assist Flow (Plots 2D/3D curves, runs Solve & Print on Board, or creates Note Card)
+  const handleMathAssistPrompt = async (finalFormula: string, promptText: string) => {
+    setIsConfirmOpen(false);
+    const trimmedFormula = finalFormula.trim();
+    const trimmedPrompt = promptText.trim();
+    if (!trimmedPrompt) return;
+
+    const { overrideObjs, cropBounds } = mathAssistCtxRef.current || {};
+    setAnalysisError(null);
+    setIsRecognizing(true);
+
+    try {
+      const currentObjs = objectsRef.current || objects;
+      const targetObjs = overrideObjs || currentObjs.filter((o) => o.type === 'stroke' || o.type === 'shape' || o.type === 'text');
+      const hasBoard = Boolean(cropBounds || targetObjs.length > 0);
+      const base64Img = hasBoard ? await getCanvasImageBase64(overrideObjs, cropBounds) : undefined;
+      const strokesJson = targetObjs.length > 0 ? JSON.stringify(targetObjs) : undefined;
+
+      const structuredPrompt = [
+        `Math Assist request${trimmedFormula ? ` for "${trimmedFormula}"` : ''}: ${trimmedPrompt}.`,
+        'Return a clean, properly defined step-by-step mathematical solution formatted across clear lines:',
+        'Given: <known problem/equation>',
+        'Step 1: <first step>',
+        'Step 2: <next step>',
+        'Answer: <final solved result>',
+        'Use clean plain text and Unicode math symbols only (no markdown **, *, #, or backticks).',
+      ].join('\n');
+
+      const data = await askAboutCanvas(user?.token || '', {
+        question: structuredPrompt,
+        role: viewMode === 'student' ? 'student' : 'teacher',
+        topic_name: selectedTopic?.name || 'Mathematics',
+        image_base64: base64Img,
+        strokes_json: strokesJson,
+        room_number: user?.roomNumber || (user?.role === 'room' ? user.fullName : roomCode || undefined),
+        teacher_email: user?.activeTeacherEmail || (user?.role === 'teacher' ? user.email : undefined),
+      });
+
+      const cleanAnswer = sanitizeAiText(data.answer) || 'Unable to compute solution from selection.';
+      const drawBox = resolveAiDrawBox(currentObjs, cropBounds, undefined, overrideObjs);
+      const solutionStrokeColor = strokeColor === '#0F172A' ? '#0F172A' : '#E2E8F0';
+      const heading = trimmedFormula ? `Math Assist: ${trimmedFormula}` : 'Math Assist Solution';
+
+      const boardSolutionObjs = buildMathSolutionBoardObjects(
+        heading,
+        cleanAnswer,
+        drawBox,
+        currentObjs.length,
+        solutionStrokeColor
+      );
+
+      let nextObjects = [...currentObjs, ...boardSolutionObjs];
+      const wants3D = /\b3d\b|\bz\s*=|\bx,\s*y\b/i.test(`${trimmedPrompt} ${trimmedFormula}`);
+      const plotExpr = data.plottable_expression?.trim() || (buildPlotCardFromExpression(trimmedFormula, trimmedFormula, 0, 0, 0) ? trimmedFormula : null);
+      if (plotExpr && (wants3D || /\b(plot|graph|curve|solve|root|derivative|integral)\b/i.test(trimmedPrompt))) {
+        const plotCard = buildPlotCardFromExpression(
+          plotExpr,
+          sanitizeAiText(data.plot_title) || trimmedFormula || `y = ${plotExpr}`,
+          drawBox.x + Math.max(drawBox.w, 480) + 24,
+          drawBox.y,
+          nextObjects.length,
+          wants3D ? '3d' : undefined
+        );
+        if (plotCard) {
+          nextObjects = [...nextObjects, plotCard];
+        }
+      }
+
+      pushToHistory(nextObjects);
+      setSelectedObjectIds(new Set());
+    } catch (err: any) {
+      console.error('Math Assist solve failed:', err);
+      setAnalysisError(err?.message || 'Math Assist failed. Please check the backend connection.');
+      setTimeout(() => setAnalysisError(null), 5000);
+    } finally {
+      setIsRecognizing(false);
+    }
+  };
+
+  const handleConfirmFormula = (finalFormula: string, preferredMode?: '2d' | '3d') => {
     setIsConfirmOpen(false);
     const trimmed = finalFormula.trim();
     if (!trimmed) return;
 
     try {
       const candidateExpr = ocrMetadata?.plottable_expression || trimmed;
+      const { cropBounds, overrideObjs } = mathAssistCtxRef.current || {};
+      const placementBox = resolveAiDrawBox(objects, cropBounds, undefined, overrideObjs);
       const newGraphObj = buildPlotCardFromExpression(
         candidateExpr,
         trimmed,
-        150,
-        80,
-        objects.length
+        placementBox.x || 150,
+        placementBox.y || 80,
+        objects.length,
+        preferredMode
       );
       if (newGraphObj) {
         pushToHistory([...objects, newGraphObj]);
@@ -2723,7 +3081,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                 Drag to crop an area for{' '}
                 <strong className="text-white">
                   {pendingCropTool === 'plot'
-                    ? 'Plot Math'
+                    ? 'Math Assist'
                     : pendingCropTool === 'visualize'
                       ? 'Visualize AI'
                       : pendingCropTool === 'do'
@@ -2796,10 +3154,19 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
         {/* Vertically Scrolled & Horizontally Responsive Whiteboard Content Layer */}
         <g transform={`translate(0, ${-scrollY}) scale(${canvasScale})`}>
-        {/* Render Saved Elements */}
-        {objects.map((obj) => {
+        {/* Render Cards/Images/Docs first, then Ink/Shapes/Text ON TOP so users can always write directly over any card */}
+        {[
+          ...objects.filter((o) => o.type === 'formula' || o.type === 'image' || o.type === 'document'),
+          ...objects.filter((o) => o.type !== 'formula' && o.type !== 'image' && o.type !== 'document'),
+        ].map((obj) => {
           const style = obj.style_json ? JSON.parse(obj.style_json) : { color: '#38BDF8', width: 3 };
           const isSelected = selectedObjectIds.has(obj.id);
+          const isCanvasDrawToolActive =
+            activeTool === 'pen' ||
+            activeTool === 'eraser' ||
+            activeTool === 'lasso' ||
+            Boolean(pendingCropTool) ||
+            Boolean(pendingDrawAreaForDo);
 
           if (obj.type === 'stroke') {
             const rawPoints: Point[] = JSON.parse(obj.geometry_json);
@@ -3110,11 +3477,16 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                     strokeWidth={2}
                     className="shadow-2xl"
                   />
-                  <foreignObject width={cardWidth} height={cardHeight} className="p-4">
+                  <foreignObject
+                    width={cardWidth}
+                    height={cardHeight}
+                    className="p-4"
+                    style={{ pointerEvents: isCanvasDrawToolActive ? 'none' : 'auto', touchAction: isCanvasDrawToolActive ? 'none' : 'auto' }}
+                  >
                     <div className="flex flex-col h-full justify-between select-none text-[var(--text-primary)]">
                       <div
                         onPointerDown={(e) => handleCardDragStart(e, obj.id, geom.x || 120, geom.y || 60)}
-                        className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-2.5 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors"
+                        className={`flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-2.5 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors ${isDrawing ? 'pointer-events-none' : 'pointer-events-auto'}`}
                         title="Click & Drag header to move floating component anywhere on canvas"
                       >
                         <span className="text-xs font-extrabold text-[var(--accent-primary)] tracking-wider uppercase flex items-center gap-1.5">
@@ -3122,9 +3494,6 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                           🌐 GROUNDED WEB RESEARCH
                         </span>
                         <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold text-[var(--text-primary)] bg-[var(--accent-primary-soft)] px-2.5 py-0.5 rounded-lg border border-[var(--border-subtle)]">
-                            Tavily AI Search
-                          </span>
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
@@ -3206,12 +3575,17 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                     strokeWidth={2}
                     className="shadow-2xl"
                   />
-                  <foreignObject width={cardWidth} height={cardHeight} className="p-4">
+                  <foreignObject
+                    width={cardWidth}
+                    height={cardHeight}
+                    className="p-4"
+                    style={{ pointerEvents: isCanvasDrawToolActive ? 'none' : 'auto', touchAction: isCanvasDrawToolActive ? 'none' : 'auto' }}
+                  >
                     <div className="flex flex-col h-full justify-between select-none text-[var(--text-primary)]">
                       {/* Header */}
                       <div
                         onPointerDown={(e) => handleCardDragStart(e, obj.id, geom.x || 140, geom.y || 70)}
-                        className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-2.5 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors"
+                        className={`flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-2.5 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors ${isDrawing ? 'pointer-events-none' : 'pointer-events-auto'}`}
                         title="Click & Drag header to move floating component anywhere on canvas"
                       >
                         <div className="flex items-center gap-2">
@@ -3221,9 +3595,6 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-lg border border-emerald-500/20">
-                            🎓 Student Friendly
-                          </span>
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
@@ -3308,11 +3679,16 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                     strokeWidth={2}
                     className="shadow-2xl"
                   />
-                  <foreignObject width={cardWidth} height={cardHeight} className="p-4">
+                  <foreignObject
+                    width={cardWidth}
+                    height={cardHeight}
+                    className="p-4"
+                    style={{ pointerEvents: isCanvasDrawToolActive ? 'none' : 'auto', touchAction: isCanvasDrawToolActive ? 'none' : 'auto' }}
+                  >
                     <div className="flex flex-col h-full justify-between select-none text-[var(--text-primary)]">
                       <div
                         onPointerDown={(e) => handleCardDragStart(e, obj.id, geom.x || 150, geom.y || 80)}
-                        className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-2.5 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors"
+                        className={`flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-2.5 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors ${isDrawing ? 'pointer-events-none' : 'pointer-events-auto'}`}
                       >
                         <div className="flex items-center gap-2">
                           <GripHorizontal className="w-4 h-4 opacity-70 text-[var(--accent-primary)]" />
@@ -3396,7 +3772,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                         )}
                       </div>
 
-                      <div className="flex items-center gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                      <div className={`flex items-center gap-2 pt-2 border-t border-[var(--border-subtle)] ${isDrawing ? 'pointer-events-none' : 'pointer-events-auto'}`}>
                         {geom.plottable_expression && (
                           <button
                             onClick={(e) => {
@@ -3415,7 +3791,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                             onPointerDown={(e) => e.stopPropagation()}
                             className="py-1.5 px-3 rounded-xl bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-bold text-xs hover:bg-emerald-500/25 cursor-pointer shrink-0"
                           >
-                            📈 Plot Graph
+                            📐 Math Plot (2D/3D)
                           </button>
                         )}
                         <button
@@ -3457,16 +3833,21 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                   strokeWidth={2}
                   className="shadow-2xl"
                 />
-                <foreignObject width={cardWidth} height={cardHeight} className="p-4">
+                <foreignObject
+                  width={cardWidth}
+                  height={cardHeight}
+                  className="p-4"
+                  style={{ pointerEvents: isCanvasDrawToolActive ? 'none' : 'auto', touchAction: isCanvasDrawToolActive ? 'none' : 'auto' }}
+                >
                   <div className="flex flex-col h-full justify-between select-none">
                     <div
                       onPointerDown={(e) => handleCardDragStart(e, obj.id, geom.x || 150, geom.y || 80)}
-                      className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2 mb-2 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors"
+                      className={`flex items-center justify-between border-b border-[var(--border-subtle)] pb-2 mb-2 cursor-grab active:cursor-grabbing hover:bg-[var(--accent-primary-soft)]/40 p-1.5 rounded-xl transition-colors ${isDrawing ? 'pointer-events-none' : 'pointer-events-auto'}`}
                       title="Click & Drag header to move floating component anywhere on canvas"
                     >
                       <span className="text-xs font-extrabold text-[var(--accent-primary)] font-mono tracking-wider uppercase flex items-center gap-1.5">
                         <GripHorizontal className="w-4 h-4 opacity-70" />
-                        📈 PLOTTED CURVE
+                        📐 MATH GRAPH (2D / 3D)
                       </span>
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-bold text-[var(--text-primary)] font-mono bg-[var(--accent-primary-soft)] px-3 py-1 rounded-lg border border-[var(--border-subtle)] shadow-sm">
@@ -3485,15 +3866,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                         </button>
                       </div>
                     </div>
-                    <div className="flex-1 w-full min-h-0 overflow-y-auto">
-                      {/* Reuse ChartCard data drawing structure */}
-                      <ChartCard
-                        data={{
-                          chart_type: 'line',
-                          labels: geom.labels,
-                          series: geom.series
-                        }}
-                      />
+                    <div className="flex-1 w-full min-h-0 overflow-hidden">
+                      <MathGraphRenderer data={geom} />
                     </div>
                   </div>
                 </foreignObject>
@@ -3654,12 +4028,17 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                   strokeWidth={1.5}
                   className="shadow-2xl"
                 />
-                <foreignObject width={docWidth} height={docHeight} className="p-0">
+                <foreignObject
+                  width={docWidth}
+                  height={docHeight}
+                  className="p-0"
+                  style={{ pointerEvents: isCanvasDrawToolActive ? 'none' : 'auto', touchAction: isCanvasDrawToolActive ? 'none' : 'auto' }}
+                >
                   <div className={`flex flex-col h-full justify-between select-none text-[var(--text-primary)] ${isMinimized ? 'rounded-xl' : 'rounded-2xl'} overflow-hidden`}>
                     {/* Document Header Bar */}
                     <div
                       onPointerDown={(e) => handleCardDragStart(e, obj.id, geom.x || 80, geom.y || 60)}
-                      className="flex items-center justify-between px-3 py-2 bg-[var(--accent-primary-soft)]/90 border-b border-[var(--border-subtle)] cursor-grab active:cursor-grabbing text-xs select-none backdrop-blur-md h-[42px]"
+                      className={`flex items-center justify-between px-3 py-2 bg-[var(--accent-primary-soft)]/90 border-b border-[var(--border-subtle)] cursor-grab active:cursor-grabbing text-xs select-none backdrop-blur-md h-[42px] ${isDrawing ? 'pointer-events-none' : 'pointer-events-auto'}`}
                       title="Drag header to move document anywhere on canvas"
                     >
                       <div className="flex items-center gap-2 truncate max-w-[55%]">
@@ -4016,13 +4395,14 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         </div>
       )}
 
-      {/* Confirm Math Modal */}
+      {/* Math Assist Modal */}
       <FormulaConfirmDialog
         isOpen={isConfirmOpen}
         onClose={() => setIsConfirmOpen(false)}
         recognizedText={recognizedFormulaText}
         ocrMetadata={ocrMetadata}
         onConfirm={handleConfirmFormula}
+        onMathPrompt={handleMathAssistPrompt}
         onVisualizeText={(text) => {
           setIsConfirmOpen(false);
           runVisualizeWithText(text);

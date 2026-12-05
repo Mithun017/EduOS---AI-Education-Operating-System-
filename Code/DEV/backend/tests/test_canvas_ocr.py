@@ -397,12 +397,13 @@ def test_ask_about_canvas_draws_logic_gate_circuit_from_truth_table(monkeypatch)
     assert res.status_code == 200
     body = res.json()
     elements = body["drawing_elements"]
-    assert len(elements) >= 6
+    assert len(elements) >= 3
     gate_nodes = [e for e in elements if e["kind"] == "logic_gate"]
     assert len(gate_nodes) == 1
     assert gate_nodes[0]["gate"] == "AND"
     assert gate_nodes[0]["inputs"] == ["A", "B"]
     assert "AND" in (body["drawing_title"] or "")
+    assert not any(e["kind"] == "rect" for e in elements)
 
     # Also test Half Adder multi-gate circuit
     res_ha = client.post(
@@ -445,7 +446,7 @@ def test_ask_about_canvas_deduplicates_colliding_gate_labels_and_lines(monkeypat
     assert "Input A" not in texts
     assert "Output Y" not in texts
     assert any(e["kind"] == "logic_gate" and e["inputs"] == ["A", "B", "C"] for e in elements)
-    assert any(e["kind"] == "text" and e.get("align") == "center" for e in elements)
+    assert not any(e["kind"] == "line" for e in elements)
 
 
 def test_ask_about_canvas_stage1_analyzes_board_before_generating_and_guards_empty_board(monkeypatch):
@@ -550,3 +551,74 @@ def test_ask_about_canvas_does_not_overperform_or_invent_extra_truth_table_rows(
     rect = next(e for e in elems_tbl if e["kind"] == "rect")
     # 3 rows -> height = 36 + 3*36 = 144 (NOT 180 for 4 rows)
     assert rect["h"] == 144
+
+
+def test_save_canvas_objects_handles_cross_session_id_collision():
+    import asyncio
+    from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+    from app.db.models import Base, Institution, User, UserRole
+    from app.db.session import get_db
+
+    async def _setup():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+        async with session_factory() as db:
+            db.add(Institution(id="demo-inst-001", name="Demo"))
+            db.add(User(
+                id="user-demo-001",
+                institution_id="demo-inst-001",
+                email="teacher@demo.eduos.ai",
+                hashed_password="x",
+                full_name="Demo",
+                role=UserRole.TEACHER,
+            ))
+            await db.commit()
+        return engine, session_factory
+
+    engine, session_factory = asyncio.run(_setup())
+
+    async def override_db():
+        async with session_factory() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        local_client = TestClient(app)
+        shared_obj = {
+            "id": "obj-99d298ee-f464-431b-9d85-e38dcf2cf338",
+            "type": "stroke",
+            "geometry_json": "[]",
+            "style_json": "{}",
+            "recognized_as": None,
+            "order_index": 0,
+        }
+
+        # 1. Save into Session A
+        r1 = local_client.post("/api/v1/canvas/session-alpha/objects", json={"objects": [shared_obj]})
+        assert r1.status_code == 200
+        assert r1.json()["saved_count"] == 1
+
+        # 2. Save identical object ID into Session B (e.g., cached localStorage board saved under fallback session)
+        r2 = local_client.post("/api/v1/canvas/session-dynamic-ai-scope/objects", json={"objects": [shared_obj]})
+        assert r2.status_code == 200
+        assert r2.json()["saved_count"] == 1
+
+        # 3. Subsequent auto-save update into Session B must update cleanly without duplicating or failing
+        updated_obj = {**shared_obj, "geometry_json": '[{"x":1,"y":2}]'}
+        r3 = local_client.post("/api/v1/canvas/session-dynamic-ai-scope/objects", json={"objects": [updated_obj]})
+        assert r3.status_code == 200
+
+        # 4. Session A keeps its original object untouched; Session B holds its scoped copy cleanly
+        get_a = local_client.get("/api/v1/canvas/session-alpha")
+        get_b = local_client.get("/api/v1/canvas/session-dynamic-ai-scope")
+        assert get_a.status_code == 200
+        assert get_b.status_code == 200
+        assert len(get_a.json()["objects"]) == 1
+        assert get_a.json()["objects"][0]["geometry_json"] == "[]"
+        assert len(get_b.json()["objects"]) == 1
+        assert get_b.json()["objects"][0]["geometry_json"] == '[{"x":1,"y":2}]'
+    finally:
+        app.dependency_overrides.clear()
+        asyncio.run(engine.dispose())

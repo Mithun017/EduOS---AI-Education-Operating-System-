@@ -332,17 +332,27 @@ class AdminService:
 
         # 2. Conversations & AI Message Telemetry (metadata only — preserves student chat privacy)
         conv_res = await self.session.execute(
-            select(Conversation).where(Conversation.institution_id == institution_id)
+            select(Conversation.id, Conversation.mode, Conversation.user_id).where(
+                Conversation.institution_id == institution_id
+            )
         )
-        conversations = list(conv_res.scalars().all())
+        conversations = conv_res.all()
         conv_mode_map = {c.id: c.mode for c in conversations}
 
         msg_res = await self.session.execute(
-            select(Message)
+            select(
+                Message.id,
+                Message.conversation_id,
+                Message.provider_used,
+                Message.response_mode,
+                Message.tokens_used,
+                Message.latency_ms,
+                Message.created_at,
+            )
             .where(Message.institution_id == institution_id)
             .order_by(Message.created_at.desc())
         )
-        messages = list(msg_res.scalars().all())
+        messages = msg_res.all()
 
         total_tokens = sum(m.tokens_used or 0 for m in messages)
         latencies = [m.latency_ms for m in messages if m.latency_ms is not None]
@@ -415,22 +425,17 @@ class AdminService:
         recent_ai_events.sort(key=lambda item: item.created_at, reverse=True)
         recent_ai_events = recent_ai_events[:25]
 
-        # 3. Academic & Canvas Counts
-        subj_count = (
+        # 3. Academic & Canvas Counts (single combined scalar query + batched GROUP BY object counts)
+        counts_row = (
             await self.session.execute(
-                select(func.count(Subject.id)).where(Subject.institution_id == institution_id)
+                select(
+                    select(func.count(Subject.id)).where(Subject.institution_id == institution_id).scalar_subquery(),
+                    select(func.count(Topic.id)).where(Topic.institution_id == institution_id).scalar_subquery(),
+                    select(func.count(KnowledgeChunk.id)).where(KnowledgeChunk.institution_id == institution_id).scalar_subquery(),
+                )
             )
-        ).scalar() or 0
-        topic_count = (
-            await self.session.execute(
-                select(func.count(Topic.id)).where(Topic.institution_id == institution_id)
-            )
-        ).scalar() or 0
-        chunk_count = (
-            await self.session.execute(
-                select(func.count(KnowledgeChunk.id)).where(KnowledgeChunk.institution_id == institution_id)
-            )
-        ).scalar() or 0
+        ).one()
+        subj_count, topic_count, chunk_count = (int(c or 0) for c in counts_row)
 
         canvas_res = await self.session.execute(
             select(CanvasSession)
@@ -439,22 +444,26 @@ class AdminService:
             .limit(15)
         )
         canvas_sessions_raw = list(canvas_res.scalars().all())
-        canvas_items: List[CanvasSessionMonitorItem] = []
-        for cs in canvas_sessions_raw:
-            obj_count = (
-                await self.session.execute(
-                    select(func.count(CanvasObject.id)).where(CanvasObject.canvas_session_id == cs.id)
-                )
-            ).scalar() or 0
-            canvas_items.append(
-                CanvasSessionMonitorItem(
-                    id=cs.id,
-                    topic_id=cs.topic_id,
-                    owner_name=user_map.get(cs.owner_user_id, cs.owner_user_id),
-                    object_count=int(obj_count),
-                    updated_at=cs.updated_at,
-                )
+        session_ids = [cs.id for cs in canvas_sessions_raw]
+        obj_counts_map: dict[str, int] = {}
+        if session_ids:
+            obj_count_rows = await self.session.execute(
+                select(CanvasObject.canvas_session_id, func.count(CanvasObject.id))
+                .where(CanvasObject.canvas_session_id.in_(session_ids))
+                .group_by(CanvasObject.canvas_session_id)
             )
+            obj_counts_map = {sid: int(cnt or 0) for sid, cnt in obj_count_rows.all()}
+
+        canvas_items: List[CanvasSessionMonitorItem] = [
+            CanvasSessionMonitorItem(
+                id=cs.id,
+                topic_id=cs.topic_id,
+                owner_name=user_map.get(cs.owner_user_id, cs.owner_user_id),
+                object_count=obj_counts_map.get(cs.id, 0),
+                updated_at=cs.updated_at,
+            )
+            for cs in canvas_sessions_raw
+        ]
 
         # 4. AI Providers status
         orchestrator = AIOrchestrator()

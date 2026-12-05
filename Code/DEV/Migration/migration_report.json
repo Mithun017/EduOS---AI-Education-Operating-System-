@@ -1,0 +1,112 @@
+{
+  "source": "C:\\Users\\MITHUN\\Desktop\\STUDIES\\STARTUP\\3.NoName\\Code\\DEV\\backend\\eduos.db",
+  "target_host": "aws-1-ap-southeast-1.pooler.supabase.com",
+  "started_at": "2026-12-05T13:06:29.749038+00:00",
+  "tables": {
+    "institutions": {
+      "sqlite_original_rows": 1,
+      "migrated_payload_rows": 2,
+      "supabase_rows_after": 2
+    },
+    "departments": {
+      "sqlite_original_rows": 1,
+      "migrated_payload_rows": 1,
+      "supabase_rows_after": 1
+    },
+    "programs": {
+      "sqlite_original_rows": 1,
+      "migrated_payload_rows": 1,
+      "supabase_rows_after": 1
+    },
+    "semesters": {
+      "sqlite_original_rows": 1,
+      "migrated_payload_rows": 1,
+      "supabase_rows_after": 1
+    },
+    "subjects": {
+      "sqlite_original_rows": 1,
+      "migrated_payload_rows": 1,
+      "supabase_rows_after": 1
+    },
+    "units": {
+      "sqlite_original_rows": 1,
+      "migrated_payload_rows": 1,
+      "supabase_rows_after": 1
+    },
+    "topics": {
+      "sqlite_original_rows": 1,
+      "migrated_payload_rows": 3,
+      "supabase_rows_after": 3
+    },
+    "resources": {
+      "sqlite_original_rows": 1,
+      "migrated_payload_rows": 1,
+      "supabase_rows_after": 1
+    },
+    "users": {
+      "sqlite_original_rows": 4,
+      "migrated_payload_rows": 5,
+      "supabase_rows_after": 5
+    },
+    "knowledge_chunks": {
+      "sqlite_original_rows": 3,
+      "migrated_payload_rows": 3,
+      "supabase_rows_after": 3
+    },
+    "conversations": {
+      "sqlite_original_rows": 22,
+      "migrated_payload_rows": 22,
+      "supabase_rows_after": 22
+    },
+    "messages": {
+      "sqlite_original_rows": 22,
+      "migrated_payload_rows": 22,
+      "supabase_rows_after": 22
+    },
+    "student_understanding_state": {
+      "sqlite_original_rows": 0,
+      "migrated_payload_rows": 0,
+      "supabase_rows_after": 0
+    },
+    "canvas_sessions": {
+      "sqlite_original_rows": 8,
+      "migrated_payload_rows": 8,
+      "supabase_rows_after": 8
+    },
+    "canvas_objects": {
+      "sqlite_original_rows": 15,
+      "migrated_payload_rows": 15,
+      "supabase_rows_after": 15
+    },
+    "telemetry_events": {
+      "sqlite_original_rows": 633,
+      "migrated_payload_rows": 633,
+      "supabase_rows_after": 633
+    },
+    "live_classrooms": {
+      "sqlite_original_rows": 18,
+      "migrated_payload_rows": 18,
+      "supabase_rows_after": 18
+    }
+  },
+  "synthetic_fk_parents_added": [
+    {
+      "table": "institutions",
+      "id": "inst_a"
+    },
+    {
+      "table": "topics",
+      "id": "topic-core-001"
+    },
+    {
+      "table": "topics",
+      "id": "dynamic-ai-scope"
+    },
+    {
+      "table": "users",
+      "id": "user-demo-001"
+    }
+  ],
+  "completed_at": "2026-12-05T13:06:50.668784+00:00",
+  "status": "success"
+}

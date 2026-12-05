@@ -391,9 +391,51 @@ const adminHeaders = (token: string) => ({
   "Authorization": `Bearer ${token}`
 });
 
+const TRANSIENT_ADMIN_STATUSES = new Set([410, 502, 503, 504]);
+
+const adminGetFetch = async (url: string, token: string): Promise<Response> => {
+  const maxAttempts = 2;
+  let lastError: unknown = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: adminHeaders(token),
+        cache: "no-store",
+      });
+      if (!TRANSIENT_ADMIN_STATUSES.has(res.status) || attempt === maxAttempts) {
+        return res;
+      }
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxAttempts) {
+        throw err;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 650));
+  }
+  throw lastError instanceof Error ? lastError : new Error("Network request failed");
+};
+
 const throwAdminApiError = async (res: Response, fallback: string): Promise<never> => {
   const errData = await res.json().catch(() => ({}));
-  const err = new Error(errData.detail || fallback) as Error & { status?: number };
+  if (
+    errData?.error === "Unimplemented" &&
+    typeof errData?.message === "string" &&
+    errData.message.includes("/v2 apis")
+  ) {
+    const err = new Error(
+      `Port 8000 is being answered by Docker ChromaDB instead of the EduOS backend (${res.status})`
+    ) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  const rawMsg =
+    (typeof errData?.detail === "string" && errData.detail) ||
+    (typeof errData?.error === "string" && errData.error) ||
+    (typeof errData?.message === "string" && errData.message) ||
+    "";
+  const msg = rawMsg ? `${rawMsg} (${res.status})` : `${fallback} (${res.status})`;
+  const err = new Error(msg) as Error & { status?: number };
   err.status = res.status;
   throw err;
 };
@@ -409,9 +451,7 @@ export const fetchAdminUsers = async (
   if (search) params.set("search", search);
   if (tag && tag !== "all") params.set("tag", tag);
   const qs = params.toString();
-  const res = await fetch(`${API_BASE_URL}/api/v1/admin/users${qs ? `?${qs}` : ""}`, {
-    headers: adminHeaders(token)
-  });
+  const res = await adminGetFetch(`${API_BASE_URL}/api/v1/admin/users${qs ? `?${qs}` : ""}`, token);
   if (!res.ok) {
     await throwAdminApiError(res, "Failed to load users");
   }
@@ -572,9 +612,7 @@ export const deleteAdminUser = async (token: string, userId: string): Promise<vo
 };
 
 export const fetchAdminMonitoring = async (token: string): Promise<AdminMonitoringSnapshot> => {
-  const res = await fetch(`${API_BASE_URL}/api/v1/admin/monitoring`, {
-    headers: adminHeaders(token)
-  });
+  const res = await adminGetFetch(`${API_BASE_URL}/api/v1/admin/monitoring`, token);
   if (!res.ok) {
     await throwAdminApiError(res, "Failed to load monitoring data");
   }
@@ -618,9 +656,7 @@ export interface TestApiProviderResult {
 }
 
 export const fetchAdminApiConfig = async (token: string): Promise<AdminApiConfig> => {
-  const res = await fetch(`${API_BASE_URL}/api/v1/admin/api-config`, {
-    headers: adminHeaders(token)
-  });
+  const res = await adminGetFetch(`${API_BASE_URL}/api/v1/admin/api-config`, token);
   if (!res.ok) {
     await throwAdminApiError(res, "Failed to load API configuration");
   }

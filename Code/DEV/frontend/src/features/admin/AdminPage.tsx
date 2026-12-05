@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ShieldCheck,
   Users,
@@ -73,6 +73,72 @@ interface AdminSession {
 }
 
 const ADMIN_STORAGE_KEY = 'eduos-admin-session';
+const ADMIN_CACHE_PREFIX = 'eduos-admin-cache:';
+
+interface AdminCacheSnapshot {
+  allUsers: AdminUserSummary[];
+  monitoring: AdminMonitoringSnapshot | null;
+  apiConfig: AdminApiConfig | null;
+  updatedAt: number;
+}
+
+const getAdminCacheKey = (email?: string | null): string | null =>
+  email ? `${ADMIN_CACHE_PREFIX}${email.trim().toLowerCase()}` : null;
+
+const readAdminCache = (email?: string | null): AdminCacheSnapshot | null => {
+  const key = getAdminCacheKey(email);
+  if (!key) return null;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      allUsers: Array.isArray(parsed.allUsers) ? parsed.allUsers : [],
+      monitoring: parsed.monitoring ?? null,
+      apiConfig: parsed.apiConfig ?? null,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+};
+
+const writeAdminCache = (email: string | null | undefined, snapshot: AdminCacheSnapshot): void => {
+  const key = getAdminCacheKey(email);
+  if (!key) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(snapshot));
+  } catch {
+    // Ignore storage quota errors
+  }
+};
+
+const clearAdminCache = (email?: string | null): void => {
+  const key = getAdminCacheKey(email);
+  if (!key) return;
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore
+  }
+};
+
+const readStoredAdminSession = (): AdminSession | null => {
+  try {
+    const persisted = localStorage.getItem(ADMIN_STORAGE_KEY);
+    if (persisted) return JSON.parse(persisted);
+    const legacy = sessionStorage.getItem(ADMIN_STORAGE_KEY);
+    if (legacy) {
+      localStorage.setItem(ADMIN_STORAGE_KEY, legacy);
+      sessionStorage.removeItem(ADMIN_STORAGE_KEY);
+      return JSON.parse(legacy);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
 
 const generateReadableTempPassword = (): string => {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$';
@@ -86,21 +152,13 @@ const generateReadableTempPassword = (): string => {
 export const AdminPage: React.FC = () => {
   const { theme, toggleTheme } = useEduOSStore();
 
-  const [adminSession, setAdminSession] = useState<AdminSession | null>(() => {
-    try {
-      const persisted = localStorage.getItem(ADMIN_STORAGE_KEY);
-      if (persisted) return JSON.parse(persisted);
-      const legacy = sessionStorage.getItem(ADMIN_STORAGE_KEY);
-      if (legacy) {
-        localStorage.setItem(ADMIN_STORAGE_KEY, legacy);
-        sessionStorage.removeItem(ADMIN_STORAGE_KEY);
-        return JSON.parse(legacy);
-      }
-      return null;
-    } catch {
-      return null;
-    }
+  const [initialBoot] = useState(() => {
+    const session = readStoredAdminSession();
+    const cached = session?.email ? readAdminCache(session.email) : null;
+    return { session, cached };
   });
+
+  const [adminSession, setAdminSession] = useState<AdminSession | null>(initialBoot.session);
 
   // Admin Login Form
   const [loginRole, setLoginRole] = useState<'super_admin' | 'college_admin'>('super_admin');
@@ -111,24 +169,37 @@ export const AdminPage: React.FC = () => {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  // Console State
+  // Console State (instant hydration from last synced snapshot for 0ms reload flash)
   const [activeTab, setActiveTab] = useState<'monitoring' | 'users' | 'bulk' | 'apis'>('monitoring');
-  const [users, setUsers] = useState<AdminUserSummary[]>([]);
-  const [allUsers, setAllUsers] = useState<AdminUserSummary[]>([]);
-  const [monitoring, setMonitoring] = useState<AdminMonitoringSnapshot | null>(null);
+  const [users, setUsers] = useState<AdminUserSummary[]>(() => initialBoot.cached?.allUsers ?? []);
+  const [allUsers, setAllUsers] = useState<AdminUserSummary[]>(() => initialBoot.cached?.allUsers ?? []);
+  const [monitoring, setMonitoring] = useState<AdminMonitoringSnapshot | null>(() => initialBoot.cached?.monitoring ?? null);
   const [monitorRoleFilter, setMonitorRoleFilter] = useState<'all' | 'room' | 'teacher' | 'student' | 'college_admin' | 'super_admin'>('all');
   const [monitorSearchQuery, setMonitorSearchQuery] = useState('');
-  const [apiConfig, setApiConfig] = useState<AdminApiConfig | null>(null);
+  const [apiConfig, setApiConfig] = useState<AdminApiConfig | null>(() => initialBoot.cached?.apiConfig ?? null);
   const [apiDraft, setApiDraft] = useState<Record<string, string>>({});
-  const [rateLimitDraft, setRateLimitDraft] = useState<number>(100);
+  const [rateLimitDraft, setRateLimitDraft] = useState<number>(() => initialBoot.cached?.apiConfig?.rate_limit_requests_per_minute ?? 100);
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
   const [apiTestResults, setApiTestResults] = useState<Record<string, TestApiProviderResult>>({});
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
   const [isSavingApis, setIsSavingApis] = useState(false);
   const [apiSavedBanner, setApiSavedBanner] = useState<string | null>(null);
   const [isLoadingData, setIsLoadingData] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => initialBoot.cached?.updatedAt ?? null);
   const [dataError, setDataError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const adminTokenRef = useRef<string | null>(adminSession?.token ?? null);
+  adminTokenRef.current = adminSession?.token ?? null;
+  const isLoadingRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const lastSyncAtRef = useRef<number>(initialBoot.cached?.updatedAt ?? 0);
+  const isRateLimitDirtyRef = useRef(false);
+  const latestAllUsersRef = useRef<AdminUserSummary[]>(allUsers);
+  latestAllUsersRef.current = allUsers;
+  const latestMonitoringRef = useRef<AdminMonitoringSnapshot | null>(monitoring);
+  latestMonitoringRef.current = monitoring;
+  const latestApiConfigRef = useRef<AdminApiConfig | null>(apiConfig);
+  latestApiConfigRef.current = apiConfig;
 
   // User Filter
   const [roleFilter, setRoleFilter] = useState<string>('all');
@@ -218,46 +289,157 @@ export const AdminPage: React.FC = () => {
   }, [adminSession?.email]);
 
   const loadConsoleData = useCallback(async () => {
-    if (!adminSession) return;
+    const token = adminTokenRef.current;
+    if (!token) return;
+    const reqId = ++requestSeqRef.current;
+    isLoadingRef.current = true;
     setIsLoadingData(true);
-    setDataError(null);
     try {
       const isFiltered = roleFilter !== 'all' || tagFilter !== 'all' || searchQuery.trim() !== '';
-      const [usersData, monitorData, apiCfgData, unfilteredUsersData] = await Promise.all([
-        fetchAdminUsers(adminSession.token, roleFilter, searchQuery, tagFilter),
-        fetchAdminMonitoring(adminSession.token),
-        fetchAdminApiConfig(adminSession.token),
-        isFiltered ? fetchAdminUsers(adminSession.token, 'all', '', 'all') : Promise.resolve(null),
+      const [usersRes, monitorRes, apiCfgRes, unfilteredUsersRes] = await Promise.allSettled([
+        fetchAdminUsers(token, roleFilter, searchQuery, tagFilter),
+        fetchAdminMonitoring(token),
+        fetchAdminApiConfig(token),
+        isFiltered ? fetchAdminUsers(token, 'all', '', 'all') : Promise.resolve(null),
       ]);
-      setUsers(usersData);
-      setAllUsers(unfilteredUsersData ?? usersData);
-      setMonitoring(monitorData);
-      setApiConfig(apiCfgData);
-      setRateLimitDraft(apiCfgData.rate_limit_requests_per_minute);
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to load admin data';
-      setDataError(msg);
-      if (err?.status === 401 || msg.toLowerCase().includes('invalid or expired authentication token') || msg.toLowerCase().includes('authentication required')) {
-        localStorage.removeItem(ADMIN_STORAGE_KEY);
-        sessionStorage.removeItem(ADMIN_STORAGE_KEY);
-        setAdminSession(null);
+
+      if (reqId !== requestSeqRef.current) return;
+
+      const failures: Array<{ label: string; err: any }> = [];
+
+      let nextAllUsers = latestAllUsersRef.current;
+      let nextMonitoring = latestMonitoringRef.current;
+      let nextApiConfig = latestApiConfigRef.current;
+
+      if (usersRes.status === 'fulfilled') {
+        setUsers(usersRes.value);
+        if (!isFiltered) {
+          setAllUsers(usersRes.value);
+          nextAllUsers = usersRes.value;
+        }
+      } else {
+        failures.push({ label: 'Users', err: usersRes.reason });
+      }
+
+      if (unfilteredUsersRes.status === 'fulfilled' && unfilteredUsersRes.value !== null) {
+        setAllUsers(unfilteredUsersRes.value);
+        nextAllUsers = unfilteredUsersRes.value;
+      } else if (unfilteredUsersRes.status === 'rejected') {
+        failures.push({ label: 'User summary', err: unfilteredUsersRes.reason });
+      }
+
+      if (monitorRes.status === 'fulfilled') {
+        setMonitoring(monitorRes.value);
+        nextMonitoring = monitorRes.value;
+      } else {
+        failures.push({ label: 'Monitoring', err: monitorRes.reason });
+      }
+
+      if (apiCfgRes.status === 'fulfilled') {
+        setApiConfig(apiCfgRes.value);
+        nextApiConfig = apiCfgRes.value;
+        if (!isRateLimitDirtyRef.current) {
+          setRateLimitDraft(apiCfgRes.value.rate_limit_requests_per_minute);
+        }
+      } else {
+        failures.push({ label: 'API configuration', err: apiCfgRes.reason });
+      }
+
+      if (failures.length < 4) {
+        const now = Date.now();
+        lastSyncAtRef.current = now;
+        setLastSyncedAt(now);
+        writeAdminCache(adminSession?.email, {
+          allUsers: nextAllUsers,
+          monitoring: nextMonitoring,
+          apiConfig: nextApiConfig,
+          updatedAt: now,
+        });
+      }
+
+      if (failures.length === 0) {
+        setDataError(null);
+      } else {
+        const authErr = failures.find(({ err }) => {
+          const m = String(err?.message || '').toLowerCase();
+          return (
+            err?.status === 401 ||
+            m.includes('invalid or expired authentication token') ||
+            m.includes('authentication required')
+          );
+        });
+        if (authErr) {
+          setDataError(authErr.err?.message || 'Authentication expired');
+          localStorage.removeItem(ADMIN_STORAGE_KEY);
+          sessionStorage.removeItem(ADMIN_STORAGE_KEY);
+          clearAdminCache(adminSession?.email);
+          setAdminSession(null);
+        } else {
+          const summary = failures
+            .map(({ label, err }) => `${label}: ${err?.message || 'Request failed'}`)
+            .join(' • ');
+          setDataError(summary);
+        }
       }
     } finally {
-      setIsLoadingData(false);
+      if (reqId === requestSeqRef.current) {
+        isLoadingRef.current = false;
+        setIsLoadingData(false);
+      }
     }
-  }, [adminSession, roleFilter, tagFilter, searchQuery]);
+  }, [adminSession?.email, roleFilter, tagFilter, searchQuery]);
 
   useEffect(() => {
     loadConsoleData();
   }, [loadConsoleData]);
 
   useEffect(() => {
-    if (!adminSession || !autoRefresh) return;
+    if (!adminSession?.email || !autoRefresh) return;
     const timer = setInterval(() => {
-      loadConsoleData();
-    }, 10000);
-    return () => clearInterval(timer);
-  }, [adminSession, autoRefresh, loadConsoleData]);
+      if (!isLoadingRef.current && document.visibilityState !== 'hidden') {
+        loadConsoleData();
+      }
+    }, 5000);
+
+    const handleResumeSync = () => {
+      if (document.visibilityState === 'hidden' || isLoadingRef.current) return;
+      if (Date.now() - lastSyncAtRef.current >= 2500) {
+        loadConsoleData();
+      }
+    };
+
+    const handleCrossTabSync = (e: StorageEvent) => {
+      const cacheKey = getAdminCacheKey(adminSession?.email);
+      if (e.key === ADMIN_STORAGE_KEY && !e.newValue) {
+        setAdminSession(null);
+        return;
+      }
+      if (cacheKey && e.key === cacheKey && e.newValue) {
+        try {
+          const snap = JSON.parse(e.newValue) as AdminCacheSnapshot;
+          if (snap.allUsers) setAllUsers(snap.allUsers);
+          if (snap.monitoring) setMonitoring(snap.monitoring);
+          if (snap.apiConfig) setApiConfig(snap.apiConfig);
+          if (typeof snap.updatedAt === 'number') {
+            lastSyncAtRef.current = snap.updatedAt;
+            setLastSyncedAt(snap.updatedAt);
+          }
+        } catch {
+          // Ignore malformed cross-tab cache
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('focus', handleResumeSync);
+    window.addEventListener('storage', handleCrossTabSync);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('focus', handleResumeSync);
+      window.removeEventListener('storage', handleCrossTabSync);
+    };
+  }, [adminSession?.email, autoRefresh, loadConsoleData]);
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -285,6 +467,18 @@ export const AdminPage: React.FC = () => {
       };
       localStorage.setItem(ADMIN_STORAGE_KEY, JSON.stringify(session));
       sessionStorage.removeItem(ADMIN_STORAGE_KEY);
+      const cached = readAdminCache(session.email);
+      if (cached) {
+        setUsers(cached.allUsers);
+        setAllUsers(cached.allUsers);
+        setMonitoring(cached.monitoring);
+        setApiConfig(cached.apiConfig);
+        if (cached.apiConfig?.rate_limit_requests_per_minute) {
+          setRateLimitDraft(cached.apiConfig.rate_limit_requests_per_minute);
+        }
+        setLastSyncedAt(cached.updatedAt);
+        lastSyncAtRef.current = cached.updatedAt;
+      }
       setAdminSession(session);
       setNeedsBootstrap(false);
       setLoginPassword('');
@@ -296,11 +490,15 @@ export const AdminPage: React.FC = () => {
   };
 
   const handleAdminLogout = () => {
+    clearAdminCache(adminSession?.email);
     localStorage.removeItem(ADMIN_STORAGE_KEY);
     sessionStorage.removeItem(ADMIN_STORAGE_KEY);
     setAdminSession(null);
     setUsers([]);
+    setAllUsers([]);
     setMonitoring(null);
+    setApiConfig(null);
+    setLastSyncedAt(null);
   };
 
   const tagBadgeClass = (tag?: string | null) => {
@@ -812,6 +1010,8 @@ export const AdminPage: React.FC = () => {
       const updated = await updateAdminApiConfig(adminSession.token, payload);
       setApiConfig(updated);
       setApiDraft({});
+      isRateLimitDirtyRef.current = false;
+      setRateLimitDraft(updated.rate_limit_requests_per_minute);
       setApiSavedBanner('API configuration updated live for the main application and persisted to .env.');
       await loadConsoleData();
     } catch (err: any) {
@@ -1039,10 +1239,14 @@ export const AdminPage: React.FC = () => {
                 ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
                 : 'bg-[var(--glass-bg)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
             }`}
-            title="Toggle 10s live monitoring auto-refresh"
+            title={
+              lastSyncedAt
+                ? `Toggle 5s live monitoring sync (last synced ${new Date(lastSyncedAt).toLocaleTimeString()})`
+                : 'Toggle 5s live monitoring sync'
+            }
           >
             <span className={`w-2 h-2 rounded-full ${autoRefresh ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
-            <span>{autoRefresh ? 'Live 10s' : 'Paused'}</span>
+            <span>{autoRefresh ? 'Live 5s' : 'Paused'}</span>
           </button>
 
           <button
@@ -2912,7 +3116,10 @@ export const AdminPage: React.FC = () => {
                       min={1}
                       max={10000}
                       value={rateLimitDraft}
-                      onChange={(e) => setRateLimitDraft(Number(e.target.value) || 100)}
+                      onChange={(e) => {
+                        isRateLimitDirtyRef.current = true;
+                        setRateLimitDraft(Number(e.target.value) || 100);
+                      }}
                       className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)]"
                     />
                   </div>

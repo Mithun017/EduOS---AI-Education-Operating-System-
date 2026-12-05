@@ -74,7 +74,7 @@ def get_masked_api_config() -> Dict[str, Any]:
             },
             {
                 "id": "tavily",
-                "label": "Tavily Web Search",
+                "label": "Web Search Engine",
                 "env_key": "TAVILY_API_KEY",
                 "is_set": is_configured_secret(settings.TAVILY_API_KEY),
                 "masked_key": mask_secret(settings.TAVILY_API_KEY),
@@ -210,7 +210,7 @@ async def test_provider_connection(
                 res = await client.post("https://api.tavily.com/search", json={"api_key": key, "query": "EduOS", "max_results": 1})
                 lat = int((time.time() - start) * 1000)
                 if res.status_code == 200:
-                    return {"provider": provider_id, "status": "ok", "latency_ms": lat, "detail": "Tavily search connected"}
+                    return {"provider": provider_id, "status": "ok", "latency_ms": lat, "detail": "Web search connected"}
                 return {"provider": provider_id, "status": "error", "latency_ms": lat, "detail": f"HTTP {res.status_code}"}
 
             if provider_id == "cloudinary":
