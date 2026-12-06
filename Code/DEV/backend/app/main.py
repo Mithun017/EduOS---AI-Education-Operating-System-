@@ -7,7 +7,7 @@ from app.core.config import settings
 from app.core.key_vault import sync_keys_from_db
 from app.core.redis_client import init_redis, close_redis, ping_redis
 from app.core.tenant import tenant_middleware
-from app.db.session import init_db, AsyncSessionLocal
+from app.db.session import init_db, dispose_db, AsyncSessionLocal
 from app.features.teacher_assistant.router import router as teacher_router
 from app.features.student_assistant.router import router as student_router
 from app.features.auth.router import router as auth_router
@@ -29,6 +29,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await close_redis()
+        await dispose_db()
 
 app = FastAPI(
     title="EduOS Prototype API",

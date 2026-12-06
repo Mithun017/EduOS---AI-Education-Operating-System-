@@ -1070,7 +1070,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   // Canvas time-spent telemetry heartbeat (tracks active duration & drawing strokes every 30s)
   useEffect(() => {
-    if (!user?.token) return;
+    const activeToken = userRef.current?.token || user?.token;
+    if (!activeToken) return;
     let lastTick = Date.now();
     const activeTopicId = selectedTopic?.id || 'dynamic-ai-scope';
     const interval = setInterval(() => {
@@ -1078,39 +1079,43 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         lastTick = Date.now();
         return;
       }
+      const latestUser = userRef.current;
+      if (!latestUser?.token) return;
       const elapsedSec = Math.max(1, Math.round((Date.now() - lastTick) / 1000));
       lastTick = Date.now();
       const strokesCount = strokesSinceHeartbeatRef.current;
       strokesSinceHeartbeatRef.current = 0;
-      void sendCanvasHeartbeat(user?.token || '', {
+      void sendCanvasHeartbeat(latestUser.token, {
         topic_id: activeTopicId,
         duration_seconds: Math.min(elapsedSec, 120),
         object_count: objectsRef.current?.length || 0,
         strokes_added: strokesCount,
-        role: user?.role || roomRole || viewMode,
-        room_number: user?.roomNumber || (user?.role === 'room' ? user.fullName : roomCode || undefined),
-        teacher_email: user?.activeTeacherEmail || (user?.role === 'teacher' ? user.email : undefined),
+        role: latestUser.role || roomRole || viewMode,
+        room_number: latestUser.roomNumber || (latestUser.role === 'room' ? latestUser.fullName : roomCode || undefined),
+        teacher_email: latestUser.activeTeacherEmail || (latestUser.role === 'teacher' ? latestUser.email : undefined),
       });
     }, 30000);
 
     return () => {
       clearInterval(interval);
+      const latestUser = userRef.current;
+      if (!latestUser?.token) return;
       const elapsedSec = Math.round((Date.now() - lastTick) / 1000);
       if (elapsedSec >= 3) {
         const strokesCount = strokesSinceHeartbeatRef.current;
         strokesSinceHeartbeatRef.current = 0;
-        void sendCanvasHeartbeat(user?.token || '', {
+        void sendCanvasHeartbeat(latestUser.token, {
           topic_id: activeTopicId,
           duration_seconds: Math.min(elapsedSec, 120),
           object_count: objectsRef.current?.length || 0,
           strokes_added: strokesCount,
-          role: user?.role || roomRole || viewMode,
-          room_number: user?.roomNumber || (user?.role === 'room' ? user.fullName : roomCode || undefined),
-          teacher_email: user?.activeTeacherEmail || (user?.role === 'teacher' ? user.email : undefined),
+          role: latestUser.role || roomRole || viewMode,
+          room_number: latestUser.roomNumber || (latestUser.role === 'room' ? latestUser.fullName : roomCode || undefined),
+          teacher_email: latestUser.activeTeacherEmail || (latestUser.role === 'teacher' ? latestUser.email : undefined),
         });
       }
     };
-  }, [selectedTopic?.id, user?.token, user?.role, user?.roomNumber, user?.activeTeacherEmail, user?.email, roomRole, viewMode, roomCode]);
+  }, [selectedTopic?.id, user?.email, user?.role, user?.roomNumber, user?.activeTeacherEmail, roomRole, viewMode, roomCode]);
 
   // 2. Auto-save objects to backend & LocalStorage on changes (serialized to prevent save races)
   const flushSaveQueue = async (token: string, targetSessionId: string, options?: { keepalive?: boolean }) => {
@@ -1161,7 +1166,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           }
         }, 2500);
       }
-    }, 350); // Fast 350ms debounce for near-instant persistence
+    }, 750); // 750ms debounce + keepalive unload flush prevents DB connection bursts while keeping saves safe
   };
 
   // Flush pending canvas edits on tab hide, pagehide, reload, or unmount

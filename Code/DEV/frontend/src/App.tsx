@@ -197,7 +197,7 @@ function App() {
 
   // Hydrate Saved Canvas History from Supabase on login/session change
   useEffect(() => {
-    const token = user?.token;
+    const token = useEduOSStore.getState().user?.token;
     if (!token || token === 'demo-token' || token.startsWith('mock')) {
       return;
     }
@@ -226,7 +226,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [user?.token, user?.email, setSavedCanvasHistory]);
+  }, [user?.email, user?.role, setSavedCanvasHistory]);
 
   // Auto-clear temporary teacher mail ID from a Room session after 1 hour
   useEffect(() => {

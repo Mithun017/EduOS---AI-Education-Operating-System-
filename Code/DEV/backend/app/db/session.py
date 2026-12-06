@@ -16,12 +16,22 @@ if _RAW_DB_URL.startswith("sqlite+aiosqlite:///./"):
 else:
     _RESOLVED_DB_URL = _RAW_DB_URL
 
-engine = create_async_engine(
-    _RESOLVED_DB_URL,
-    echo=False,
-    future=True,
-    pool_pre_ping=True
-)
+_engine_kwargs: dict = {
+    "echo": False,
+    "future": True,
+    "pool_pre_ping": True,
+}
+if not _RESOLVED_DB_URL.startswith("sqlite"):
+    # Stay safely under Supabase session-pooler's 15-client ceiling across reloads/tabs.
+    _engine_kwargs.update({
+        "pool_size": 3,
+        "max_overflow": 3,
+        "pool_timeout": 20,
+        "pool_recycle": 180,
+        "pool_use_lifo": True,
+    })
+
+engine = create_async_engine(_RESOLVED_DB_URL, **_engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
@@ -36,6 +46,13 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             yield session
         finally:
             await session.close()
+
+
+async def dispose_db() -> None:
+    try:
+        await engine.dispose()
+    except Exception as exc:
+        logger.debug(f"DB engine dispose notice: {exc}")
 
 async def _ensure_user_columns(conn):
     """Idempotently add newer User columns on existing prototype databases."""
