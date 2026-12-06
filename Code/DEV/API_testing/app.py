@@ -1,11 +1,22 @@
 import os
 import sys
 import time
-import json
-import base64
+from pathlib import Path
+
 import requests
 import streamlit as st
-from pathlib import Path
+
+if str(Path(__file__).parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).parent))
+
+from db_diagnostics import (
+    DEFAULT_SUPABASE_FREE_QUOTA_MB,
+    inspect_cloudinary_storage,
+    inspect_database,
+    inspect_redis,
+    load_env_vars,
+    mask_dsn,
+)
 
 # Set page configuration
 st.set_page_config(
@@ -65,24 +76,6 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Load environment variables
-def load_env_vars():
-    possible_paths = [
-        Path(__file__).parent / ".env",
-        Path(__file__).parent.parent / "backend" / ".env",
-        Path(__file__).parent.parent.parent / ".env",
-    ]
-    for p in possible_paths:
-        if p.exists():
-            with open(p, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#") and "=" in line:
-                        k, v = line.split("=", 1)
-                        os.environ[k.strip()] = v.strip().strip("'\"")
-            return str(p)
-    return None
-
 env_file_loaded = load_env_vars()
 
 # App Header
@@ -99,7 +92,17 @@ with st.sidebar:
     gemini_key = os.getenv("GOOGLE_GEMINI_API_KEY", "")
     tavily_key = os.getenv("TAVILY_API_KEY", "")
     cloudinary_name = os.getenv("CLOUDINARY_CLOUD_NAME", "")
+    db_url_env = os.getenv("DATABASE_URL", "")
+    redis_url_env = os.getenv("REDIS_URL", "")
     backend_url = st.text_input("Backend API Base URL", value="http://127.0.0.1:8000")
+    db_quota_mb = st.number_input(
+        "Online DB Quota (MB)",
+        min_value=50.0,
+        max_value=1024000.0,
+        value=float(os.getenv("DB_STORAGE_QUOTA_MB", DEFAULT_SUPABASE_FREE_QUOTA_MB)),
+        step=100.0,
+        help="Used to compute storage left on managed Postgres (500 MB = Supabase Free tier).",
+    )
 
     st.markdown("---")
     st.markdown(f"**NVIDIA NIM Key:** `{'✓ Set' if nim_key else '❌ Missing'}`")
@@ -107,10 +110,13 @@ with st.sidebar:
     st.markdown(f"**Gemini Key:** `{'✓ Set' if gemini_key else '❌ Missing'}`")
     st.markdown(f"**Tavily Key:** `{'✓ Set' if tavily_key else '❌ Missing'}`")
     st.markdown(f"**Cloudinary:** `{'✓ Set' if cloudinary_name else '❌ Missing'}`")
+    st.markdown(f"**Database URL:** `{'✓ Set' if db_url_env else '❌ Missing'}`")
+    st.markdown(f"**Redis URL:** `{'✓ Set' if redis_url_env else '❌ Missing'}`")
 
 # Tabs Navigation
-tab_health, tab_nim, tab_groq, tab_gemini, tab_tavily, tab_cloudinary, tab_backend = st.tabs([
+tab_health, tab_db, tab_nim, tab_groq, tab_gemini, tab_tavily, tab_cloudinary, tab_backend = st.tabs([
     "📊 Health Dashboard",
+    "🗄️ Databases & Vectors",
     "🟢 NVIDIA NIM",
     "⚡ Groq LLM",
     "✨ Google Gemini",
@@ -182,23 +188,38 @@ with tab_health:
                 status, msg = "FAIL", str(e)
             results.append(("Tavily Web Search", status, msg, lat))
 
-        # 5. Cloudinary
+        # 5. Cloudinary (Ping + Storage Quota)
         with st.spinner("Testing Cloudinary..."):
-            start = time.time()
-            try:
-                sec = os.getenv("CLOUDINARY_API_SECRET", "")
-                k = os.getenv("CLOUDINARY_API_KEY", "")
-                auth_str = base64.b64encode(f"{k}:{sec}".encode()).decode()
-                res = requests.get(f"https://api.cloudinary.com/v1_1/{cloudinary_name}/ping", headers={"Authorization": f"Basic {auth_str}"}, timeout=8)
-                lat = int((time.time() - start) * 1000)
-                status = "PASS" if res.status_code == 200 else "FAIL"
-                msg = f"Cloudinary ping OK ({lat}ms)" if status == "PASS" else f"HTTP {res.status_code}"
-            except Exception as e:
-                lat = int((time.time() - start) * 1000)
-                status, msg = "FAIL", str(e)
-            results.append(("Cloudinary Storage", status, msg, lat))
+            cloud_res = inspect_cloudinary_storage()
+            results.append(("Cloudinary Storage", cloud_res["status"], cloud_res["message"], cloud_res.get("latency_ms", 0)))
 
-        # 6. EduOS FastAPI Backend
+        # 6. Online Database & Vectors
+        with st.spinner("Testing Online Database & pgvector..."):
+            db_res = inspect_database(quota_mb=db_quota_mb)
+            if db_res["status"] == "PASS":
+                st_info = db_res.get("storage", {})
+                vec_info = db_res.get("vectors", {})
+                left_txt = (
+                    f"{st_info.get('remaining_human')} left ({st_info.get('used_human')} / {db_quota_mb:.0f} MB)"
+                    if st_info.get("remaining_human")
+                    else f"Used: {st_info.get('used_human')}"
+                )
+                vec_txt = (
+                    f"pgvector v{vec_info.get('extension_version')} ({vec_info.get('total_populated_vectors', 0)}/{vec_info.get('total_rows', 0)} vectors)"
+                    if vec_info.get("extension_installed")
+                    else "pgvector missing"
+                )
+                db_msg = f"{db_res['provider']} • {left_txt} • {vec_txt}"
+            else:
+                db_msg = db_res["message"]
+            results.append(("Online Database & Vectors", db_res["status"], db_msg, db_res.get("latency_ms", 0)))
+
+        # 7. Redis Cache
+        with st.spinner("Testing Redis Cache..."):
+            redis_res = inspect_redis()
+            results.append(("Redis Cache", redis_res["status"], redis_res["message"], redis_res.get("latency_ms", 0)))
+
+        # 8. EduOS FastAPI Backend
         with st.spinner("Testing EduOS Backend API..."):
             start = time.time()
             try:
@@ -215,7 +236,12 @@ with tab_health:
         cols = st.columns(3)
         for idx, (name, status, msg, lat) in enumerate(results):
             with cols[idx % 3]:
-                badge = "<span class='badge-pass'>PASS</span>" if status == "PASS" else "<span class='badge-fail'>FAIL</span>"
+                if status == "PASS":
+                    badge = "<span class='badge-pass'>PASS</span>"
+                elif status == "SKIPPED":
+                    badge = "<span class='badge-skip'>SKIP</span>"
+                else:
+                    badge = "<span class='badge-fail'>FAIL</span>"
                 st.markdown(f"""
                 <div class='card'>
                     <h4>{name}</h4>
@@ -223,6 +249,145 @@ with tab_health:
                     <p><small>{msg}</small></p>
                 </div>
                 """, unsafe_allow_html=True)
+
+# ---------------------------------------------------------
+# TAB 2: Databases, Storage & Vectors
+# ---------------------------------------------------------
+with tab_db:
+    st.subheader("🗄️ Online Database Connectivity, Storage Quota & Vector Inspector")
+    st.write("Verify online PostgreSQL/Supabase connectivity, inspect remaining storage capacity, audit `pgvector` embeddings, and check Redis & Cloudinary storage.")
+
+    col_cfg1, col_cfg2 = st.columns([2, 1])
+    with col_cfg1:
+        st.caption(f"Configured `.env` DATABASE_URL: `{mask_dsn(db_url_env) or 'Not set'}`")
+        custom_db_url = st.text_input(
+            "Optional Custom Database URL Override (leave blank to test `.env` DATABASE_URL)",
+            value="",
+            type="password",
+            placeholder="postgresql://user:pass@host:5432/postgres",
+        )
+    with col_cfg2:
+        st.caption(f"Configured REDIS_URL: `{mask_dsn(redis_url_env) or 'Not set'}`")
+        include_system_tables = st.checkbox("Include Supabase internal schemas (auth/storage/realtime)", value=False)
+
+    if st.button("🔍 Inspect Online Databases, Storage & Vectors", type="primary", use_container_width=True):
+        with st.spinner("Connecting to online database and inspecting storage & vectors..."):
+            target_dsn = custom_db_url.strip() or None
+            db_report = inspect_database(database_url=target_dsn, quota_mb=db_quota_mb)
+            redis_report = inspect_redis()
+            cloud_report = inspect_cloudinary_storage()
+
+        if db_report["status"] == "PASS":
+            st.success(f"✅ {db_report['message']} | Version: `{db_report.get('version', 'N/A')}` | Active Connections: `{db_report.get('active_connections', 'N/A')}`")
+
+            storage = db_report.get("storage", {})
+            st.markdown("### 💾 Database Storage Capacity")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Storage Used", storage.get("used_human", "N/A"), f"{storage.get('used_mb', 0)} MB")
+            m2.metric(
+                "Storage Left",
+                storage.get("remaining_human") or "Set Quota",
+                f"{storage.get('remaining_mb')} MB" if storage.get("remaining_mb") is not None else None,
+            )
+            m3.metric(
+                "Configured Quota",
+                f"{storage.get('quota_mb'):.0f} MB" if storage.get("quota_mb") else "Unset",
+                f"{storage.get('used_percent')}% used" if storage.get("used_percent") is not None else None,
+            )
+            m4.metric("Round-Trip Latency", f"{db_report.get('latency_ms', 0)} ms", "Online Cloud" if db_report.get("is_online") else "Local")
+
+            if storage.get("used_percent") is not None:
+                st.progress(min(1.0, float(storage["used_percent"]) / 100.0))
+            st.caption(f"Quota basis: {storage.get('quota_source')}")
+
+            schema_rows = db_report.get("schema_breakdown", [])
+            if schema_rows:
+                with st.expander("Schema Size Breakdown"):
+                    st.dataframe(schema_rows, use_container_width=True)
+
+            table_rows = db_report.get("all_tables", []) if include_system_tables else db_report.get("tables", [])
+            st.markdown(f"### 📋 Table Storage & Row Counts ({len(table_rows)} tables shown)")
+            if table_rows:
+                st.dataframe(
+                    [
+                        {
+                            "Schema": t["schema"],
+                            "Table": t["table"],
+                            "Est. Rows": t["est_rows"],
+                            "Total Size": t["total_human"],
+                            "Total Bytes": t["total_bytes"],
+                        }
+                        for t in table_rows
+                    ],
+                    use_container_width=True,
+                )
+
+            st.markdown("### 🧬 Vector Database (`pgvector`) Diagnostics")
+            vec = db_report.get("vectors", {})
+            v1, v2, v3, v4 = st.columns(4)
+            v1.metric(
+                "pgvector Extension",
+                f"v{vec.get('extension_version')}" if vec.get("extension_installed") else "Missing",
+                "Installed & Active" if vec.get("extension_installed") else "Not Enabled",
+            )
+            v2.metric("Vector Columns", vec.get("total_columns", 0))
+            v3.metric(
+                "Populated Embeddings",
+                f"{vec.get('total_populated_vectors', 0)} / {vec.get('total_rows', 0)}",
+                f"Payload: {vec.get('total_payload_human', '0 B')}",
+            )
+            v4.metric("Vector Indexes", len(vec.get("indexes", [])))
+
+            if vec.get("query_smoke_ok"):
+                st.success(f"⚡ Vector Operator Test Passed: {vec.get('query_smoke_detail')}")
+            else:
+                st.warning(f"⚠️ Vector Operator Check: {vec.get('query_smoke_detail')}")
+
+            if vec.get("columns"):
+                st.dataframe(
+                    [
+                        {
+                            "Schema": c["schema"],
+                            "Table": c["table"],
+                            "Column": c["column"],
+                            "Vector Type": c["type"],
+                            "Dimensions": c["dimensions"],
+                            "Total Rows": c["total_rows"],
+                            "Populated Vectors": c["populated_vectors"],
+                            "Missing Vectors": c["missing_vectors"],
+                            "Est. Vector Payload": c["est_vector_payload_human"],
+                        }
+                        for c in vec["columns"]
+                    ],
+                    use_container_width=True,
+                )
+
+            if vec.get("indexes"):
+                st.markdown("#### Vector Indexes")
+                st.dataframe(vec["indexes"], use_container_width=True)
+            elif vec.get("extension_installed"):
+                st.info("ℹ️ No HNSW or IVFFlat vector index created yet (currently uses exact sequential cosine scan — recommended once embeddings exceed a few thousand rows).")
+        elif db_report["status"] == "SKIPPED":
+            st.warning(db_report["message"])
+        else:
+            st.error(f"❌ Online Database Connection Failed: {db_report['message']}")
+
+        st.markdown("### ⚡ Redis & ☁️ Cloudinary Storage Summary")
+        sc1, sc2 = st.columns(2)
+        with sc1:
+            if redis_report["status"] == "PASS":
+                st.success(f"Redis Connected ({redis_report['latency_ms']} ms)")
+                st.write(f"- **Used Memory:** `{redis_report.get('used_human')}`")
+                st.write(f"- **Remaining:** `{redis_report.get('remaining_human')}`")
+            else:
+                st.warning(f"Redis ({mask_dsn(redis_url_env)}): {redis_report['message']}")
+        with sc2:
+            if cloud_report["status"] == "PASS":
+                st.success(f"Cloudinary Connected ({cloud_report['latency_ms']} ms) — Plan: `{cloud_report.get('plan', 'N/A')}`")
+                st.write(f"- **Storage Used:** `{cloud_report.get('storage_used_human')}` (`{cloud_report.get('objects_count', 0)}` objects)")
+                st.write(f"- **Credits Left:** `{cloud_report.get('credits_remaining')}` / `{cloud_report.get('credits_limit')}`")
+            else:
+                st.error(f"Cloudinary: {cloud_report['message']}")
 
 # ---------------------------------------------------------
 # TAB 2: NVIDIA NIM
@@ -370,17 +535,21 @@ with tab_tavily:
 with tab_cloudinary:
     st.subheader("☁️ Cloudinary Object & Image Storage")
     st.write(f"Active Cloud Name: `'{cloudinary_name}'`")
-    if st.button("☁️ Test Cloudinary Ping"):
-        with st.spinner("Pinging Cloudinary API..."):
-            sec = os.getenv("CLOUDINARY_API_SECRET", "")
-            k = os.getenv("CLOUDINARY_API_KEY", "")
-            auth_str = base64.b64encode(f"{k}:{sec}".encode()).decode()
-            res = requests.get(f"https://api.cloudinary.com/v1_1/{cloudinary_name}/ping", headers={"Authorization": f"Basic {auth_str}"}, timeout=8)
-            if res.status_code == 200:
-                st.success("Cloudinary account ping successful!")
-                st.json(res.json())
+    if st.button("☁️ Test Cloudinary Ping & Storage Quota"):
+        with st.spinner("Querying Cloudinary ping & storage usage..."):
+            cloud_res = inspect_cloudinary_storage()
+            if cloud_res["status"] == "PASS":
+                st.success(cloud_res["message"])
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Storage Used", cloud_res.get("storage_used_human", "N/A"))
+                c2.metric("Credits Left", f"{cloud_res.get('credits_remaining', 'N/A')} / {cloud_res.get('credits_limit', 'N/A')}")
+                c3.metric("Stored Objects", cloud_res.get("objects_count", "N/A"))
+                c4.metric("Bandwidth Used", cloud_res.get("bandwidth_used_human", "N/A"))
+                if cloud_res.get("raw_usage"):
+                    with st.expander("View Raw Cloudinary Usage JSON"):
+                        st.json(cloud_res["raw_usage"])
             else:
-                st.error(f"Ping failed: HTTP {res.status_code}")
+                st.error(cloud_res["message"])
 
 # ---------------------------------------------------------
 # TAB 7: EduOS Backend API
