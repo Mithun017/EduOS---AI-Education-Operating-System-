@@ -256,6 +256,19 @@ class TelemetryEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
 
+class SavedCanvasHistory(Base):
+    __tablename__ = "saved_canvas_history"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    institution_id: Mapped[str] = mapped_column(String, ForeignKey("institutions.id", ondelete="CASCADE"), nullable=False, index=True)
+    owner_user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    topic_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    objects_json: Mapped[str] = mapped_column(Text, nullable=False)
+    object_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
 class LiveClassroom(Base):
     __tablename__ = "live_classrooms"
 

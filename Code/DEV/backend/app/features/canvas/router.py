@@ -9,6 +9,7 @@ import json
 import base64
 import urllib.parse
 from typing import List, Optional, Dict, Any, Tuple
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +17,7 @@ from sqlalchemy import select, delete
 from sqlalchemy.exc import IntegrityError
 
 from app.db.session import get_db
-from app.db.models import CanvasSession, CanvasObject, UserRole
+from app.db.models import CanvasSession, CanvasObject, SavedCanvasHistory, UserRole
 from app.core.security import get_current_token_payload, get_active_teacher_from_payload
 from app.core.tenant import require_tenant_context
 from app.ai.orchestrator import AIOrchestrator, AIRequest, AIMessage
@@ -77,6 +78,22 @@ class CanvasSessionSchema(BaseModel):
 class CanvasObjectsBatchRequest(BaseModel):
     objects: List[CanvasObjectSchema]
 
+
+class SavedCanvasHistoryCreate(BaseModel):
+    id: Optional[str] = None
+    title: str
+    topic_id: Optional[str] = None
+    objects: List[Dict[str, Any]] = []
+
+
+class SavedCanvasHistoryItem(BaseModel):
+    id: str
+    title: str
+    topic_id: Optional[str] = None
+    timestamp: str
+    objects: List[Dict[str, Any]] = []
+    objectCount: int = 0
+
 class RecognizeFormulaRequest(BaseModel):
     strokes_json: Optional[str] = None
     image_base64: Optional[str] = None # Base64 PNG image of selection area
@@ -100,6 +117,131 @@ class PlotResponse(BaseModel):
     chart_type: str # line
     labels: List[str]
     series: List[Dict[str, Any]]
+
+@router.get("/history", response_model=List[SavedCanvasHistoryItem])
+async def list_saved_canvas_history(
+    db: AsyncSession = Depends(get_db),
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+):
+    user_id = str(token_payload.get("sub") or "user-demo-001")
+    rows = (
+        await db.execute(
+            select(SavedCanvasHistory)
+            .where(
+                SavedCanvasHistory.institution_id == tenant_id,
+                SavedCanvasHistory.owner_user_id == user_id,
+            )
+            .order_by(SavedCanvasHistory.created_at.desc())
+            .limit(100)
+        )
+    ).scalars().all()
+
+    items: List[SavedCanvasHistoryItem] = []
+    for r in rows:
+        try:
+            objs = json.loads(r.objects_json or "[]")
+            if not isinstance(objs, list):
+                objs = []
+        except Exception:
+            objs = []
+        created = r.created_at or datetime.now(timezone.utc)
+        ts_label = created.strftime("%b %d %I:%M %p").replace(" 0", " ")
+        items.append(
+            SavedCanvasHistoryItem(
+                id=r.id,
+                title=r.title,
+                topic_id=r.topic_id,
+                timestamp=ts_label,
+                objects=objs,
+                objectCount=int(r.object_count or len(objs)),
+            )
+        )
+    return items
+
+
+@router.post("/history", response_model=SavedCanvasHistoryItem, status_code=status.HTTP_201_CREATED)
+async def create_saved_canvas_history(
+    payload: SavedCanvasHistoryCreate,
+    db: AsyncSession = Depends(get_db),
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+):
+    user_id = str(token_payload.get("sub") or "user-demo-001")
+    clean_title = (payload.title or "").strip() or "Whiteboard Session"
+    note_id = (payload.id or "").strip() or f"canvas-{uuid.uuid4().hex[:12]}"
+    objs = payload.objects or []
+
+    existing = (
+        await db.execute(
+            select(SavedCanvasHistory).where(
+                SavedCanvasHistory.id == note_id,
+                SavedCanvasHistory.institution_id == tenant_id,
+                SavedCanvasHistory.owner_user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing:
+        existing.title = clean_title
+        existing.topic_id = payload.topic_id
+        existing.objects_json = json.dumps(objs)
+        existing.object_count = len(objs)
+        row = existing
+    else:
+        owner_conflict = (
+            await db.execute(
+                select(SavedCanvasHistory.id).where(SavedCanvasHistory.id == note_id)
+            )
+        ).scalar_one_or_none()
+        if owner_conflict:
+            note_id = f"canvas-{uuid.uuid4().hex[:12]}"
+        row = SavedCanvasHistory(
+            id=note_id,
+            institution_id=tenant_id,
+            owner_user_id=user_id,
+            topic_id=payload.topic_id,
+            title=clean_title,
+            objects_json=json.dumps(objs),
+            object_count=len(objs),
+        )
+        db.add(row)
+
+    await db.commit()
+    await db.refresh(row)
+    created = row.created_at or datetime.now(timezone.utc)
+    ts_label = created.strftime("%b %d %I:%M %p").replace(" 0", " ")
+    return SavedCanvasHistoryItem(
+        id=row.id,
+        title=row.title,
+        topic_id=row.topic_id,
+        timestamp=ts_label,
+        objects=objs,
+        objectCount=row.object_count,
+    )
+
+
+@router.delete("/history/{note_id}", status_code=status.HTTP_200_OK)
+async def delete_saved_canvas_history(
+    note_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_id: str = Depends(require_tenant_context),
+    token_payload: dict = Depends(get_current_token_payload),
+):
+    user_id = str(token_payload.get("sub") or "user-demo-001")
+    row = (
+        await db.execute(
+            select(SavedCanvasHistory).where(
+                SavedCanvasHistory.id == note_id,
+                SavedCanvasHistory.institution_id == tenant_id,
+                SavedCanvasHistory.owner_user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row:
+        await db.delete(row)
+        await db.commit()
+    return {"status": "deleted", "id": note_id}
+
 
 # Endpoints
 @router.get("/session", response_model=CanvasSessionSchema)

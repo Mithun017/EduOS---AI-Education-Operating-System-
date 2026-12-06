@@ -10,7 +10,7 @@ import { SaveCanvasModal } from './SaveCanvasModal';
 import { SecondBrainGraphModal } from './SecondBrainGraphModal';
 import { DocumentCanvasModal } from './DocumentCanvasModal';
 import type { DocumentAnnotationData } from './DocumentCanvasModal';
-import { fetchCanvasSession, saveCanvasObjects, recognizeFormula, searchWebForSelection, visualizeConceptForSelection, askAboutCanvas, sendCanvasHeartbeat } from '../../lib/api';
+import { fetchCanvasSession, saveCanvasObjects, createSavedCanvasHistory, recognizeFormula, searchWebForSelection, visualizeConceptForSelection, askAboutCanvas, sendCanvasHeartbeat } from '../../lib/api';
 import type { CanvasObject, RecognizeFormulaResult, CanvasDrawingElement } from '../../lib/api';
 import { MathGraphRenderer, normalizeMathExpr } from './MathGraphRenderer';
 
@@ -713,12 +713,14 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   // 1. Fetch Canvas Session on mount/topic change (with LocalStorage fallback for seamless F5 reloads)
   useEffect(() => {
     const activeTopicId = selectedTopic?.id || 'dynamic-ai-scope';
-    const localSaved = localStorage.getItem(`eduos-canvas-${activeTopicId}`);
+    const storageKey = `eduos-canvas-${user?.email || 'anon'}-${activeTopicId}`;
+    const localSaved = localStorage.getItem(storageKey);
 
     if (localSaved) {
       try {
         const parsed = JSON.parse(localSaved);
         if (Array.isArray(parsed)) {
+          objectsRef.current = parsed;
           setObjects(parsed);
           setHistory([parsed]);
           setHistoryIndex(0);
@@ -743,12 +745,17 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             conversationId
           );
           if (cancelled) return;
+          sessionIdRef.current = session.id;
           setSessionId(session.id);
-          if (session.objects && session.objects.length > 0) {
+
+          if (pendingSaveObjectsRef.current) {
+            void flushSaveQueue(user.token, session.id).catch(() => {});
+          } else if (session.objects && session.objects.length > 0) {
+            objectsRef.current = session.objects;
             setObjects(session.objects);
             setHistory([session.objects]);
             setHistoryIndex(0);
-            localStorage.setItem(`eduos-canvas-${activeTopicId}`, JSON.stringify(session.objects));
+            localStorage.setItem(storageKey, JSON.stringify(session.objects));
           }
           return;
         } catch (err: any) {
@@ -760,7 +767,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           }
           if (!cancelled) {
             console.warn("Backend canvas session unavailable, using local session:", err);
-            setSessionId(`session-${activeTopicId}`);
+            const fallbackId = `session-${activeTopicId}`;
+            sessionIdRef.current = fallbackId;
+            setSessionId(fallbackId);
           }
           return;
         }
@@ -772,11 +781,31 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     return () => {
       cancelled = true;
     };
-  }, [user?.token, selectedTopic?.id, conversationId]);
+  }, [user?.token, user?.email, selectedTopic?.id, conversationId]);
 
   const objectsRef = useRef<CanvasObject[]>([]);
   const lastSeqRef = useRef<number>(0);
   const roomRoleRef = useRef<string>(roomRole);
+  const sessionIdRef = useRef<string | null>(sessionId);
+  const userRef = useRef(user);
+  const topicIdRef = useRef<string>(selectedTopic?.id || 'dynamic-ai-scope');
+  const mockModeRef = useRef<boolean>(mockMode);
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    topicIdRef.current = selectedTopic?.id || 'dynamic-ai-scope';
+  }, [selectedTopic?.id]);
+
+  useEffect(() => {
+    mockModeRef.current = mockMode;
+  }, [mockMode]);
 
   useEffect(() => {
     objectsRef.current = objects;
@@ -833,7 +862,15 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         if (msg && msg.type === 'complete_session') {
           const currentCanvasObjects = objectsRef.current || [];
           if (msg.save_requested && currentCanvasObjects.length > 0) {
-            saveCanvasToHistory(currentCanvasObjects, msg.title || 'Classroom Session');
+            const created = saveCanvasToHistory(currentCanvasObjects, msg.title || 'Classroom Session');
+            if (created && userRef.current?.token && !mockModeRef.current) {
+              void createSavedCanvasHistory(userRef.current.token, {
+                id: created.id,
+                title: created.title,
+                topic_id: topicIdRef.current,
+                objects: currentCanvasObjects,
+              }).catch(() => {});
+            }
             setSaveNotification(true);
             setTimeout(() => setSaveNotification(false), 3000);
           }
@@ -942,7 +979,15 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           } else if (msgType === 'session_completed') {
             const completedTitle = data.title || 'Live Classroom Session';
             const completedObjects = Array.isArray(data.canvas_objects) ? data.canvas_objects : objects;
-            saveCanvasToHistory(completedObjects, completedTitle);
+            const created = saveCanvasToHistory(completedObjects, completedTitle);
+            if (created && userRef.current?.token && !mockModeRef.current) {
+              void createSavedCanvasHistory(userRef.current.token, {
+                id: created.id,
+                title: created.title,
+                topic_id: topicIdRef.current,
+                objects: completedObjects,
+              }).catch(() => {});
+            }
             setSessionCompletedNotice(completedTitle);
             localStorage.removeItem('eduos_student_name');
 
@@ -952,6 +997,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             setHistoryIndex(0);
             setSelectedObjectIds(new Set());
             objectsRef.current = [];
+            triggerAutoSave([]);
           } else if (msgType === 'presence_update') {
             setConnectedStudents(data.connected_students || [], data.teacher_connected ?? true);
           } else if (msgType === 'teacher_disconnected') {
@@ -1060,14 +1106,14 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   }, [selectedTopic?.id, user?.token, user?.role, user?.roomNumber, user?.activeTeacherEmail, user?.email, roomRole, viewMode, roomCode]);
 
   // 2. Auto-save objects to backend & LocalStorage on changes (serialized to prevent save races)
-  const flushSaveQueue = async (token: string, targetSessionId: string) => {
-    if (saveInFlightRef.current) return;
+  const flushSaveQueue = async (token: string, targetSessionId: string, options?: { keepalive?: boolean }) => {
+    if (saveInFlightRef.current && !options?.keepalive) return;
     saveInFlightRef.current = true;
     try {
       while (pendingSaveObjectsRef.current) {
         const snapshot = pendingSaveObjectsRef.current;
         pendingSaveObjectsRef.current = null;
-        await saveCanvasObjects(token, targetSessionId, snapshot);
+        await saveCanvasObjects(token, targetSessionId, snapshot, options);
       }
     } finally {
       saveInFlightRef.current = false;
@@ -1076,7 +1122,9 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   const triggerAutoSave = (updatedObjects: CanvasObject[]) => {
     const activeTopicId = selectedTopic?.id || 'dynamic-ai-scope';
-    localStorage.setItem(`eduos-canvas-${activeTopicId}`, JSON.stringify(updatedObjects));
+    const currentUser = userRef.current || user;
+    const storageKey = `eduos-canvas-${currentUser?.email || 'anon'}-${activeTopicId}`;
+    localStorage.setItem(storageKey, JSON.stringify(updatedObjects));
 
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -1086,26 +1134,59 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       saveRetryTimerRef.current = null;
     }
 
-    if (!user || !sessionId || mockMode) return;
-
     pendingSaveObjectsRef.current = updatedObjects;
+
+    const targetToken = currentUser?.token;
+    const targetSessionId = sessionIdRef.current || sessionId;
+    if (!targetToken || !targetSessionId || mockModeRef.current || mockMode) return;
 
     saveTimerRef.current = setTimeout(async () => {
       try {
-        await flushSaveQueue(user.token, sessionId);
+        await flushSaveQueue(targetToken, targetSessionId);
       } catch (err) {
         console.warn("Auto-save delayed (saved locally), retrying shortly:", err);
         saveRetryTimerRef.current = setTimeout(async () => {
           try {
             pendingSaveObjectsRef.current = objectsRef.current || updatedObjects;
-            await flushSaveQueue(user.token, sessionId);
+            await flushSaveQueue(targetToken, targetSessionId);
           } catch {
             // Persisted safely in localStorage; next edit will sync to backend
           }
         }, 2500);
       }
-    }, 1000); // 1 second debounce
+    }, 350); // Fast 350ms debounce for near-instant persistence
   };
+
+  // Flush pending canvas edits on tab hide, pagehide, reload, or unmount
+  useEffect(() => {
+    const flushPendingWithKeepalive = () => {
+      if (!pendingSaveObjectsRef.current) return;
+      const targetToken = userRef.current?.token;
+      const targetSessionId = sessionIdRef.current;
+      if (!targetToken || !targetSessionId || mockModeRef.current) return;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      void flushSaveQueue(targetToken, targetSessionId, { keepalive: true }).catch(() => {});
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingWithKeepalive();
+      }
+    };
+
+    window.addEventListener('pagehide', flushPendingWithKeepalive);
+    window.addEventListener('beforeunload', flushPendingWithKeepalive);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingWithKeepalive);
+      window.removeEventListener('beforeunload', flushPendingWithKeepalive);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      flushPendingWithKeepalive();
+    };
+  }, []);
 
   // Push new state to undo/redo history
   const pushToHistory = (newObjects: CanvasObject[]) => {
@@ -3085,7 +3166,17 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   const handleConfirmSaveModal = (title: string) => {
     setIsSaveModalOpen(false);
-    saveCanvasToHistory(objects, title);
+    const createdSession = saveCanvasToHistory(objects, title);
+    if (createdSession && user?.token && !mockMode) {
+      void createSavedCanvasHistory(user.token, {
+        id: createdSession.id,
+        title: createdSession.title,
+        topic_id: selectedTopic?.id || 'dynamic-ai-scope',
+        objects,
+      }).catch((err) => {
+        console.warn("Failed to persist saved canvas history to Supabase:", err);
+      });
+    }
     setSaveNotification(true);
     setTimeout(() => setSaveNotification(false), 2500);
 
@@ -3098,20 +3189,27 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       }));
     }
 
-    // Immediately reset canvas to open a fresh new whiteboard
+    // Immediately reset active whiteboard and sync cleared active board
     setObjects([]);
     setHistory([[]]);
     setHistoryIndex(0);
     setSelectedObjectIds(new Set());
     objectsRef.current = [];
+    triggerAutoSave([]);
   };
 
   // Listen for canvas load requests from Left History Sidebar
   useEffect(() => {
     if (activeCanvasSessionToLoad) {
-      setObjects(activeCanvasSessionToLoad.objects);
-      setHistory([activeCanvasSessionToLoad.objects]);
+      const loadedObjs = Array.isArray(activeCanvasSessionToLoad.objects)
+        ? activeCanvasSessionToLoad.objects
+        : [];
+      objectsRef.current = loadedObjs;
+      setObjects(loadedObjs);
+      setHistory([loadedObjs]);
       setHistoryIndex(0);
+      setSelectedObjectIds(new Set());
+      triggerAutoSave(loadedObjs);
       loadCanvasSession(null); // Reset session loader trigger
     }
   }, [activeCanvasSessionToLoad, loadCanvasSession]);

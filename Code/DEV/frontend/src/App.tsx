@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, Routes, Route, Navigate } from 'react-router-dom';
 import { useEduOSStore } from './store/store';
-import { refreshAuthSession, checkInRoomTeacher } from './lib/api';
+import {
+  refreshAuthSession,
+  checkInRoomTeacher,
+  fetchSavedCanvasHistory,
+  deleteSavedCanvasHistory,
+  logoutUserSession,
+} from './lib/api';
 import { TeacherAssistant } from './features/teacher-assistant/TeacherAssistant';
 import { StudentAssistant } from './features/student-assistant/StudentAssistant';
 import { FloatingChatWidget } from './features/chat/FloatingChatWidget';
@@ -30,6 +36,7 @@ function App() {
     setViewMode,
     theme,
     savedCanvasHistory,
+    setSavedCanvasHistory,
     deleteCanvasFromHistory,
     loadCanvasSession,
     roomId,
@@ -119,14 +126,14 @@ function App() {
       }
     } else if (pathname === '/teacher') {
       if (viewMode !== 'teacher') setViewMode('teacher');
-      if (!user) {
-        setUser({
-          token: 'jwt-token-val-12345',
-          role: 'teacher',
-          fullName: 'Prof. Sarah Jenkins',
-          institutionId: 'demo-inst-001',
-          email: 'teacher@demo.eduos.ai'
-        });
+      const currentUser = useEduOSStore.getState().user;
+      if (
+        !currentUser ||
+        currentUser.token === 'jwt-token-val-12345' ||
+        currentUser.fullName === 'Prof. Sarah Jenkins'
+      ) {
+        if (currentUser) setUser(null);
+        setIsLoginModalOpen(true);
       }
       if (roomRole !== 'teacher') setRoomSession({ roomId, roomRole: 'teacher' });
     } else if (pathname === '/login') {
@@ -188,6 +195,39 @@ function App() {
     };
   }, [user?.email, user?.role]);
 
+  // Hydrate Saved Canvas History from Supabase on login/session change
+  useEffect(() => {
+    const token = user?.token;
+    if (!token || token === 'demo-token' || token.startsWith('mock')) {
+      return;
+    }
+    let cancelled = false;
+    fetchSavedCanvasHistory(token)
+      .then((serverNotes) => {
+        if (cancelled) return;
+        setSavedCanvasHistory(
+          serverNotes.map((n) => ({
+            id: n.id,
+            title: n.title,
+            timestamp: n.timestamp,
+            objects: Array.isArray(n.objects) ? n.objects : [],
+            objectCount:
+              typeof n.objectCount === 'number'
+                ? n.objectCount
+                : Array.isArray(n.objects)
+                  ? n.objects.length
+                  : 0,
+          }))
+        );
+      })
+      .catch((err) => {
+        console.warn("Could not hydrate canvas history from backend:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.token, user?.email, setSavedCanvasHistory]);
+
   // Auto-clear temporary teacher mail ID from a Room session after 1 hour
   useEffect(() => {
     if (user?.role !== 'room' || !user.activeTeacherEmail) return;
@@ -235,8 +275,11 @@ function App() {
   }, [user?.role, user?.activeTeacherEmail, user?.activeTeacherExpiresAt]);
 
   const handleLogout = () => {
+    const currentToken = user?.token;
     confirmedJoinKeyRef.current = null;
+    void logoutUserSession(currentToken);
     setUser(null);
+    setSavedCanvasHistory([]);
     localStorage.removeItem('eduos_student_name');
     setRoomSession({ roomId: null, roomSecret: null });
     setIsJoinModalOpen(false);
@@ -404,7 +447,14 @@ function App() {
                       </button>
 
                       <button
-                        onClick={() => deleteCanvasFromHistory(sess.id)}
+                        onClick={() => {
+                          deleteCanvasFromHistory(sess.id);
+                          if (user?.token) {
+                            void deleteSavedCanvasHistory(user.token, sess.id).catch((err) => {
+                              console.warn("Failed to delete canvas history on server:", err);
+                            });
+                          }
+                        }}
                         className="p-1.5 text-[var(--text-secondary)] hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-all cursor-pointer"
                         title="Delete Session"
                       >

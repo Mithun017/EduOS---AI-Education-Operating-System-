@@ -8,6 +8,7 @@ from passlib.context import CryptContext
 import redis.asyncio as aioredis
 
 from app.core.config import settings
+from app.core.redis_client import get_redis_client
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
@@ -28,9 +29,26 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
         effective_minutes = max(int(settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES or 0), LONG_SESSION_MINUTES)
         expire = datetime.now(timezone.utc) + timedelta(minutes=effective_minutes)
     
-    to_encode.update({"exp": expire, "type": "access"})
+    to_encode.update({"exp": expire, "type": "access", "jti": str(uuid.uuid4())})
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
+
+
+async def revoke_access_token(payload: dict) -> bool:
+    """Record a revoked access token `jti` in Upstash/Redis until its expiry."""
+    jti = (payload or {}).get("jti")
+    exp = (payload or {}).get("exp")
+    r_client = get_redis_client()
+    if not jti or not r_client:
+        return False
+    try:
+        ttl = 3600
+        if exp is not None:
+            ttl = max(60, int(float(exp) - datetime.now(timezone.utc).timestamp()))
+        await r_client.setex(f"revoked:access:{jti}", ttl, "1")
+        return True
+    except Exception:
+        return False
 
 async def create_refresh_token(user_id: str, redis_client: Optional[aioredis.Redis] = None) -> str:
     jti = str(uuid.uuid4())
@@ -79,13 +97,13 @@ async def verify_refresh_token(token: str, redis_client: Optional[aioredis.Redis
 def decode_token(token: str) -> Optional[dict]:
     if not token:
         return None
-    if token.startswith("jwt-token") or token.startswith("mock") or token == "demo-token" or "teacher" in token:
+    if token.startswith("jwt-token") or token.startswith("mock") or token == "demo-token":
         return {
             "sub": "user-demo-001",
             "role": "teacher",
-            "full_name": "Prof. Sarah Jenkins",
+            "full_name": "Demo Whiteboard User",
             "institution_id": "demo-inst-001",
-            "email": "teacher@demo.eduos.ai"
+            "email": "user-demo-001@demo.eduos.local"
         }
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
@@ -97,8 +115,9 @@ async def get_current_token_payload(token: Optional[str] = Depends(oauth2_scheme
     default_payload = {
         "sub": "user-demo-001",
         "role": "teacher",
+        "full_name": "Demo Whiteboard User",
         "institution_id": "demo-inst-001",
-        "email": "teacher@demo.eduos.ai",
+        "email": "user-demo-001@demo.eduos.local",
     }
     if not token or token.startswith("jwt-token") or token.startswith("mock"):
         return default_payload
@@ -142,6 +161,20 @@ async def require_strict_token_payload(token: Optional[str] = Depends(oauth2_sch
             detail="Invalid token payload",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    jti = payload.get("jti")
+    r_client = get_redis_client()
+    if jti and r_client:
+        try:
+            if await r_client.exists(f"revoked:access:{jti}"):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session has been signed out",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     return payload
 
 

@@ -12,6 +12,7 @@ from app.core.security import (
     verify_password,
     get_password_hash,
     create_access_token,
+    revoke_access_token,
     require_strict_token_payload,
     get_active_teacher_from_payload,
 )
@@ -434,3 +435,12 @@ async def refresh_session(
         active_teacher_name=active_teacher_name,
         active_teacher_expires_at=active_teacher_expires_at,
     )
+
+
+@router.post("/logout")
+async def logout_session(
+    token_payload: dict = Depends(require_strict_token_payload),
+):
+    """Revoke active access token in hosted Redis (fail-open if Redis is unavailable)."""
+    revoked = await revoke_access_token(token_payload)
+    return {"status": "logged_out", "redis_revoked": revoked}

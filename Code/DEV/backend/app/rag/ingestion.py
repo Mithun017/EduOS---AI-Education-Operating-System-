@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 import logging
@@ -89,11 +90,14 @@ async def upload_resource_file(
 
     if HAS_CLOUDINARY and settings.CLOUDINARY_CLOUD_NAME and settings.CLOUDINARY_CLOUD_NAME != "your_cloudinary_cloud_name_here":
         try:
-            # Upload raw file (handles PDFs, slides, text etc)
-            cloudinary.uploader.upload(
+            configure_cloudinary()
+            # Upload raw file off the event loop (handles PDFs, slides, text etc)
+            await asyncio.to_thread(
+                cloudinary.uploader.upload,
                 content,
                 public_id=storage_key,
-                resource_type="raw"
+                resource_type="raw",
+                overwrite=True,
             )
             logger.info(f"Successfully uploaded resource file to Cloudinary: {storage_key}")
         except Exception as e:

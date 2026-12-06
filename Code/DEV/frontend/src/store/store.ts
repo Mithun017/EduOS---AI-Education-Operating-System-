@@ -105,7 +105,8 @@ interface EduOSStore {
   toggleTheme: () => void;
   setCanvasModeActive: (active: boolean) => void;
   setTeacherResponseMode: (mode: 'hybrid' | 'institution_grounded' | 'general') => void;
-  saveCanvasToHistory: (objects: any[], title?: string) => void;
+  saveCanvasToHistory: (objects: any[], title?: string, meta?: { id?: string; timestamp?: string }) => SavedCanvasSession | null;
+  setSavedCanvasHistory: (sessions: SavedCanvasSession[]) => void;
   deleteCanvasFromHistory: (id: string) => void;
   loadCanvasSession: (session: SavedCanvasSession | null) => void;
 
@@ -145,13 +146,7 @@ const getInitialTheme = (): 'light' | 'dark' => {
 export const useEduOSStore = create<EduOSStore>()(
   persist(
     (set) => ({
-      user: {
-        token: 'jwt-token-val-12345',
-        role: 'teacher',
-        fullName: 'Prof. Sarah Jenkins',
-        institutionId: 'demo-inst-001',
-        email: 'teacher@demo.eduos.ai'
-      },
+      user: null,
       teachers: [],
       students: [],
       subjects: [],
@@ -181,33 +176,38 @@ export const useEduOSStore = create<EduOSStore>()(
       pendingBoardObject: null,
 
       setUser: (user) => set({ user }),
-      saveCanvasToHistory: (objects: any[], title?: string) => {
-        if (!objects || objects.length === 0) return;
+      saveCanvasToHistory: (objects: any[], title?: string, meta?: { id?: string; timestamp?: string }) => {
+        if (!objects || objects.length === 0) return null;
         const targetTitle = title || `Whiteboard Note #${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        const newSession: SavedCanvasSession = {
+          id: meta?.id || `canvas-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          title: targetTitle,
+          timestamp: meta?.timestamp || (new Date().toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })),
+          objects,
+          objectCount: objects.length
+        };
+        let created: SavedCanvasSession | null = newSession;
         set((state) => {
           // Prevent rapid duplicate saves (e.g. duplicate triggers within short timeframe with same content)
           const lastSaved = state.savedCanvasHistory[0];
           if (lastSaved) {
+            const isSameId = lastSaved.id === newSession.id;
             const isSameTitle = lastSaved.title === targetTitle;
             const isSameCount = lastSaved.objectCount === objects.length;
             const isDuplicateObjects = JSON.stringify(lastSaved.objects) === JSON.stringify(objects);
-            if (isDuplicateObjects || (isSameTitle && isSameCount)) {
+            if (isSameId || isDuplicateObjects || (isSameTitle && isSameCount)) {
+              created = null;
               return state;
             }
           }
 
-          const newSession: SavedCanvasSession = {
-            id: `canvas-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-            title: targetTitle,
-            timestamp: new Date().toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            objects,
-            objectCount: objects.length
-          };
           return {
             savedCanvasHistory: [newSession, ...state.savedCanvasHistory]
           };
         });
+        return created;
       },
+      setSavedCanvasHistory: (sessions: SavedCanvasSession[]) => set({ savedCanvasHistory: sessions }),
       deleteCanvasFromHistory: (id: string) => set((state) => ({
         savedCanvasHistory: state.savedCanvasHistory.filter(s => s.id !== id)
       })),
@@ -426,4 +426,17 @@ export const useEduOSStore = create<EduOSStore>()(
       selectedTopic: state.selectedTopic?.id === topicId ? newSelectedTopic : state.selectedTopic
     };
   })
-}), { name: 'eduos-state-storage' }));
+}), {
+      name: 'eduos-state-storage',
+      onRehydrateStorage: () => (state) => {
+        if (
+          state?.user &&
+          (state.user.token === 'jwt-token-val-12345' ||
+            state.user.fullName === 'Prof. Sarah Jenkins' ||
+            state.user.token.startsWith('mock'))
+        ) {
+          state.setUser(null);
+          state.setSavedCanvasHistory([]);
+        }
+      },
+    }));

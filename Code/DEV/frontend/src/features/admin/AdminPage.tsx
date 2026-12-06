@@ -273,9 +273,7 @@ export const AdminPage: React.FC = () => {
   const [quickBulkRole, setQuickBulkRole] = useState<'student' | 'teacher'>('student');
   const [bulkMode, setBulkMode] = useState<'file' | 'paste' | 'table'>('file');
   const [bulkDefaultTag, setBulkDefaultTag] = useState('');
-  const [bulkInput, setBulkInput] = useState(
-    'Maya Lin, maya.lin@demo.eduos.ai\nRohan Patel, rohan.patel@demo.eduos.ai'
-  );
+  const [bulkInput, setBulkInput] = useState('');
   const [bulkRows, setBulkRows] = useState<BulkParsedStudentRow[]>([]);
   const [bulkWarnings, setBulkWarnings] = useState<string[]>([]);
   const [bulkFileName, setBulkFileName] = useState<string | null>(null);

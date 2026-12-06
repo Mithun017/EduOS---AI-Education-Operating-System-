@@ -102,6 +102,22 @@ export const refreshAuthSession = async (token: string): Promise<LoginResponse> 
   return response.json();
 };
 
+export const logoutUserSession = async (token?: string): Promise<void> => {
+  if (!token) return;
+  try {
+    await fetch(`${API_BASE_URL}/api/v1/auth/logout`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+      },
+      keepalive: true,
+    });
+  } catch {
+    // Fail-open client logout so local session always clears
+  }
+};
+
 export const lookupLiveClassroom = async (roomNumber: string): Promise<{
   found: boolean;
   room_id: string;
@@ -882,7 +898,8 @@ export const fetchCanvasSession = async (
 export const saveCanvasObjects = async (
   token: string,
   sessionId: string,
-  objects: CanvasObject[]
+  objects: CanvasObject[],
+  options?: { keepalive?: boolean }
 ): Promise<{ status: string; saved_count: number }> => {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 12000);
@@ -894,7 +911,8 @@ export const saveCanvasObjects = async (
         ...(token ? { "Authorization": `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ objects }),
-      signal: controller.signal,
+      signal: options?.keepalive ? undefined : controller.signal,
+      keepalive: Boolean(options?.keepalive),
     });
     if (!response.ok) {
       throw new Error(`Failed to save canvas objects (${response.status})`);
@@ -902,6 +920,70 @@ export const saveCanvasObjects = async (
     return response.json();
   } finally {
     window.clearTimeout(timeoutId);
+  }
+};
+
+export interface SavedCanvasHistoryDTO {
+  id: string;
+  title: string;
+  topic_id?: string | null;
+  timestamp: string;
+  objects: any[];
+  objectCount: number;
+}
+
+export const fetchSavedCanvasHistory = async (
+  token: string
+): Promise<SavedCanvasHistoryDTO[]> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/history`, {
+    headers: {
+      "Authorization": `Bearer ${token}`,
+    },
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    const err: any = new Error(`Failed to load canvas history (${response.status})`);
+    err.status = response.status;
+    throw err;
+  }
+  return response.json();
+};
+
+export const createSavedCanvasHistory = async (
+  token: string,
+  payload: {
+    id?: string;
+    title: string;
+    topic_id?: string | null;
+    objects: any[];
+  }
+): Promise<SavedCanvasHistoryDTO> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/history`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to save canvas history (${response.status})`);
+  }
+  return response.json();
+};
+
+export const deleteSavedCanvasHistory = async (
+  token: string,
+  noteId: string
+): Promise<void> => {
+  const response = await fetch(`${API_BASE_URL}/api/v1/canvas/history/${encodeURIComponent(noteId)}`, {
+    method: "DELETE",
+    headers: {
+      "Authorization": `Bearer ${token}`,
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to delete canvas history (${response.status})`);
   }
 };
 

@@ -341,42 +341,136 @@ async def verify_registered_classroom_student(
 @app.post("/api/v1/classroom/upload-document")
 async def upload_classroom_document(file: UploadFile = File(...)):
     """
-    Upload documents (PDF, Word, PPT, Excel, TXT, etc.) for classroom document sharing.
-    Saves file to server uploads directory and returns accessible download/preview URL.
+    Upload documents/images (PDF, Word, PPT, Excel, TXT, PNG/JPG, etc.) for classroom sharing.
+    Uploads to Cloudinary (`secure_url`) when configured, with local `/uploads` fallback.
     """
     try:
         raw_filename = file.filename or "document.bin"
         clean_name = os.path.basename(raw_filename).replace(" ", "_")
         unique_prefix = uuid.uuid4().hex[:8]
         saved_filename = f"{unique_prefix}_{clean_name}"
-        file_path = os.path.join(UPLOAD_DIR, saved_filename)
-        
+
         content = await file.read()
         file_size = len(content)
-        
+
         # Max limit 50MB
         if file_size > 50 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="File size exceeds maximum allowed limit of 50MB.")
-            
-        with open(file_path, "wb") as f:
-            f.write(content)
-            
-        file_url = f"/uploads/{saved_filename}"
+
         ext = os.path.splitext(raw_filename)[1].lower().lstrip(".")
-        
+        file_url: Optional[str] = None
+        storage_provider = "local"
+        public_id: Optional[str] = None
+
+        # Prefer persistent Cloudinary cloud object storage when configured
+        try:
+            from app.rag.ingestion import HAS_CLOUDINARY, cloudinary, configure_cloudinary
+            configure_cloudinary()
+            if (
+                HAS_CLOUDINARY
+                and cloudinary is not None
+                and settings.CLOUDINARY_CLOUD_NAME
+                and settings.CLOUDINARY_API_KEY
+                and settings.CLOUDINARY_API_SECRET
+            ):
+                import asyncio
+                is_image = ext in {"png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"}
+                res_type = "image" if is_image else "raw"
+                upload_result = await asyncio.to_thread(
+                    cloudinary.uploader.upload,
+                    content,
+                    folder="eduos/classroom_uploads",
+                    public_id=os.path.splitext(saved_filename)[0] if is_image else saved_filename,
+                    resource_type=res_type,
+                    overwrite=True,
+                )
+                cloudinary_secure_url = upload_result.get("secure_url") or upload_result.get("url")
+                public_id = upload_result.get("public_id")
+                if cloudinary_secure_url:
+                    storage_provider = "cloudinary"
+                    if is_image:
+                        file_url = cloudinary_secure_url
+                    else:
+                        import urllib.parse
+                        file_url = (
+                            f"/api/v1/classroom/cloudinary-file"
+                            f"?public_id={urllib.parse.quote(public_id or '', safe='')}"
+                            f"&resource_type={res_type}"
+                            f"&filename={urllib.parse.quote(raw_filename, safe='')}"
+                        )
+        except Exception as cloud_err:
+            logger.warning(f"Cloudinary upload fallback to local disk ({raw_filename}): {cloud_err}")
+
+        if not file_url:
+            file_path = os.path.join(UPLOAD_DIR, saved_filename)
+            with open(file_path, "wb") as f:
+                f.write(content)
+            file_url = f"/uploads/{saved_filename}"
+
         return {
             "status": "success",
             "file_url": file_url,
             "filename": raw_filename,
             "file_size": file_size,
             "content_type": file.content_type or "application/octet-stream",
-            "extension": ext
+            "extension": ext,
+            "storage_provider": storage_provider,
+            "public_id": public_id,
         }
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Failed to upload document: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to process document upload: {str(e)}")
+
+
+@app.get("/api/v1/classroom/cloudinary-file")
+async def fetch_cloudinary_classroom_file(
+    public_id: str,
+    resource_type: str = "raw",
+    filename: Optional[str] = None,
+):
+    """
+    Stream a Cloudinary raw/PDF/office asset using a short-lived signed download URL
+    so PDF/ZIP/Office delivery never fails with 401 CDN ACL restrictions or stale signatures.
+    """
+    if not public_id or not public_id.startswith("eduos/"):
+        raise HTTPException(status_code=400, detail="Invalid Cloudinary asset public_id")
+    if resource_type not in ("raw", "image", "video"):
+        raise HTTPException(status_code=400, detail="Invalid resource_type")
+
+    from fastapi import Response
+    import mimetypes
+    import httpx
+    from app.rag.ingestion import HAS_CLOUDINARY, cloudinary, configure_cloudinary
+
+    configure_cloudinary()
+    if not HAS_CLOUDINARY or cloudinary is None:
+        raise HTTPException(status_code=503, detail="Cloudinary storage unavailable")
+
+    signed_url = cloudinary.utils.private_download_url(
+        public_id,
+        "",
+        resource_type=resource_type,
+        type="upload",
+        attachment=False,
+    )
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as http_client:
+        upstream = await http_client.get(signed_url)
+    if upstream.status_code != 200:
+        raise HTTPException(status_code=upstream.status_code, detail="Cloudinary asset retrieval failed")
+
+    resolved_name = os.path.basename(filename or public_id.split("/")[-1]) or "document"
+    guessed_type, _ = mimetypes.guess_type(resolved_name)
+    media_type = guessed_type or upstream.headers.get("content-type") or "application/octet-stream"
+    return Response(
+        content=upstream.content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{resolved_name}"',
+            "Cache-Control": "private, max-age=300",
+        },
+    )
 
 
 @app.websocket("/ws/classroom/{room_id}")
