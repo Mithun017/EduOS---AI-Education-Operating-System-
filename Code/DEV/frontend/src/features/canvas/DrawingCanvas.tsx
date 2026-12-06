@@ -710,7 +710,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
   const saveInFlightRef = useRef(false);
   const pendingSaveObjectsRef = useRef<CanvasObject[] | null>(null);
 
-  // 1. Fetch Canvas Session on mount/topic change (with LocalStorage fallback for seamless F5 reloads)
+  // 1. Fetch Canvas Session on mount/topic change (with LocalStorage fallback for offline/instant loads)
   useEffect(() => {
     const activeTopicId = selectedTopic?.id || 'dynamic-ai-scope';
     const storageKey = `eduos-canvas-${user?.email || 'anon'}-${activeTopicId}`;
@@ -728,6 +728,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       } catch (e) {
         console.warn("Failed to parse local canvas storage", e);
       }
+    } else {
+      objectsRef.current = [];
+      setObjects([]);
+      setHistory([[]]);
+      setHistoryIndex(0);
     }
 
     if (!user) return;
@@ -750,12 +755,13 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
           if (pendingSaveObjectsRef.current) {
             void flushSaveQueue(user.token, session.id).catch(() => {});
-          } else if (session.objects && session.objects.length > 0) {
-            objectsRef.current = session.objects;
-            setObjects(session.objects);
-            setHistory([session.objects]);
+          } else {
+            const serverObjs = Array.isArray(session.objects) ? session.objects : [];
+            objectsRef.current = serverObjs;
+            setObjects(serverObjs);
+            setHistory([serverObjs]);
             setHistoryIndex(0);
-            localStorage.setItem(storageKey, JSON.stringify(session.objects));
+            localStorage.setItem(storageKey, JSON.stringify(serverObjs));
           }
           return;
         } catch (err: any) {
@@ -1064,6 +1070,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   // Canvas time-spent telemetry heartbeat (tracks active duration & drawing strokes every 30s)
   useEffect(() => {
+    if (!user?.token) return;
     let lastTick = Date.now();
     const activeTopicId = selectedTopic?.id || 'dynamic-ai-scope';
     const interval = setInterval(() => {

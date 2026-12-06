@@ -219,7 +219,7 @@ export const DbVaultEncryptionPanel: React.FC<DbVaultEncryptionPanelProps> = ({
 
       {/* Stored Keys Table in api-env */}
       {vaultKeys.length > 0 && (
-        <div className="overflow-x-auto scrollbar-thin rounded-xl border border-[var(--border-subtle)]">
+        <div className="overflow-x-auto overflow-y-hidden scrollbar-thin rounded-xl border border-[var(--border-subtle)]">
           <table className="w-full text-left text-xs">
             <thead className="bg-[var(--card-bg)] text-[10px] uppercase text-[var(--text-secondary)] font-mono">
               <tr>

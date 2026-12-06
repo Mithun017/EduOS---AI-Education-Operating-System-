@@ -171,10 +171,14 @@
   }
 
   .overflow-y-auto,
-  .overflow-x-auto {
-    scroll-behavior: smooth;
-    overscroll-behavior: contain;
+  .overflow-x-auto,
+  .overflow-auto {
+    overscroll-behavior: auto;
     -webkit-overflow-scrolling: touch;
+  }
+
+  .overflow-x-auto:not(.overflow-y-auto):not(.overflow-y-scroll) {
+    overflow-y: hidden;
   }
 
   @media (prefers-reduced-motion: reduce) {

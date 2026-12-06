@@ -209,6 +209,57 @@ export const AdminPage: React.FC = () => {
   }, []);
   const activeTabRef = useRef<AdminTabId>(activeTab);
   activeTabRef.current = activeTab;
+  const adminMainRef = useRef<HTMLElement | null>(null);
+
+  const handleAdminWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    const mainEl = adminMainRef.current;
+    if (!mainEl || e.ctrlKey || e.deltaY === 0) return;
+
+    const dy =
+      e.deltaMode === 1
+        ? e.deltaY * 32
+        : e.deltaMode === 2
+          ? e.deltaY * mainEl.clientHeight
+          : e.deltaY;
+    if (!dy) return;
+
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    const numInput = target.closest('input[type="number"]') as HTMLInputElement | null;
+    if (numInput && document.activeElement === numInput) {
+      numInput.blur();
+    }
+
+    // Hovering over the sticky top header/tabs: forward vertical wheel directly to <main>
+    if (!mainEl.contains(target)) {
+      mainEl.scrollTop += dy;
+      return;
+    }
+
+    // Walk up from target to <main> to check if an inner vertical scroller can absorb the wheel
+    let node: HTMLElement | null = target;
+    while (node && node !== mainEl) {
+      const style = window.getComputedStyle(node);
+      const oy = style.overflowY;
+      const isVerticalScroller =
+        (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+        node.scrollHeight > node.clientHeight + 2;
+
+      if (isVerticalScroller) {
+        const canScrollDown = dy > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1;
+        const canScrollUp = dy < 0 && node.scrollTop > 1;
+        if (canScrollDown || canScrollUp) {
+          return;
+        }
+        // Inner scroller is at its boundary — immediately chain scroll up to <main>
+        e.preventDefault();
+        mainEl.scrollTop += dy;
+        return;
+      }
+      node = node.parentElement;
+    }
+  }, []);
   const [users, setUsers] = useState<AdminUserSummary[]>(() => initialBoot.cached?.allUsers ?? []);
   const [allUsers, setAllUsers] = useState<AdminUserSummary[]>(() => initialBoot.cached?.allUsers ?? []);
   const [monitoring, setMonitoring] = useState<AdminMonitoringSnapshot | null>(() => initialBoot.cached?.monitoring ?? null);
@@ -1318,7 +1369,10 @@ export const AdminPage: React.FC = () => {
   // 2. ADMIN DASHBOARD
   // ============================================================================
   return (
-    <div className="flex flex-col h-dvh max-h-dvh w-full overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]">
+    <div
+      onWheel={handleAdminWheel}
+      className="flex flex-col h-dvh max-h-dvh w-full overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]"
+    >
       {/* Admin Top Header */}
       <header className="border-b border-[var(--border-subtle)] bg-[var(--glass-bg)] backdrop-blur-md px-3 sm:px-4 md:px-6 py-2.5 sm:py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0">
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
@@ -1341,7 +1395,7 @@ export const AdminPage: React.FC = () => {
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex items-center gap-1 sm:gap-1.5 bg-[var(--input-bg)] p-1 rounded-xl border border-[var(--border-subtle)] overflow-x-auto max-w-full scrollbar-thin">
+        <div className="flex items-center gap-1 sm:gap-1.5 bg-[var(--input-bg)] p-1 rounded-xl border border-[var(--border-subtle)] overflow-x-auto overflow-y-hidden max-w-full scrollbar-thin">
           <button
             onClick={() => setActiveTab('monitoring')}
             className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all cursor-pointer shrink-0 ${
@@ -1440,7 +1494,7 @@ export const AdminPage: React.FC = () => {
       </header>
 
       {/* Main Scrollable Content */}
-      <main className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6">
+      <main ref={adminMainRef} className="flex-1 min-h-0 overflow-y-auto p-4 md:p-6 space-y-6">
         {dataError && (
           <div className="p-3.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 text-xs font-medium flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -2372,7 +2426,7 @@ export const AdminPage: React.FC = () => {
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto overflow-y-hidden">
                 <table className="w-full text-left text-xs">
                   <thead className="text-[10px] uppercase text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
                     <tr>

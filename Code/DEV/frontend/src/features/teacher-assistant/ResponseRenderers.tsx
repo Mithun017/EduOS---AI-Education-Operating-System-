@@ -97,7 +97,7 @@ export const RoadmapDiagram: React.FC<{ data: RoadmapData }> = ({ data }) => {
         <h4 className="font-semibold text-lg text-[var(--text-primary)]">Topic Roadmap & Learning Path</h4>
       </div>
 
-      <div className="w-full overflow-x-auto bg-[var(--card-bg)] p-4 rounded-xl border border-[var(--border-subtle)]">
+      <div className="w-full overflow-x-auto overflow-y-hidden bg-[var(--card-bg)] p-4 rounded-xl border border-[var(--border-subtle)]">
         <svg viewBox="0 0 600 240" className="w-full min-w-[500px] h-auto">
           <defs>
             <marker id="arrow" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">

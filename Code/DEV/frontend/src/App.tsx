@@ -124,7 +124,7 @@ function App() {
           setIsJoinModalOpen(true);
         }
       }
-    } else if (pathname === '/teacher') {
+    } else if (pathname === '/room') {
       if (viewMode !== 'teacher') setViewMode('teacher');
       const currentUser = useEduOSStore.getState().user;
       if (
@@ -481,7 +481,8 @@ function App() {
         {/* Feature Workspace with React Router Paths */}
         <div className="flex-1 min-w-0 h-full min-h-0 transition-all duration-300 overflow-hidden">
           <Routes>
-            <Route path="/teacher" element={<TeacherAssistant appControls={appControls} />} />
+            <Route path="/room" element={<TeacherAssistant appControls={appControls} />} />
+            <Route path="/teacher" element={<Navigate to="/room" replace />} />
             <Route path="/student" element={<StudentAssistant appControls={appControls} />} />
             <Route path="/join" element={<StudentAssistant appControls={appControls} />} />
             <Route
@@ -494,7 +495,7 @@ function App() {
                 )
               }
             />
-            <Route path="*" element={<Navigate to={viewMode === 'student' ? '/student' : '/teacher'} replace />} />
+            <Route path="*" element={<Navigate to={viewMode === 'student' ? '/student' : '/room'} replace />} />
           </Routes>
         </div>
       </main>

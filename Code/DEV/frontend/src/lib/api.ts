@@ -965,6 +965,7 @@ export const createSavedCanvasHistory = async (
       "Authorization": `Bearer ${token}`,
     },
     body: JSON.stringify(payload),
+    keepalive: true,
   });
   if (!response.ok) {
     throw new Error(`Failed to save canvas history (${response.status})`);

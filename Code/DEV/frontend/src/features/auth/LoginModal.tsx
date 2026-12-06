@@ -50,7 +50,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose }) => {
         roomCode: session.roomNumber || null,
         roomRole: 'teacher',
       });
-      navigate('/teacher');
+      navigate('/room');
     }
     onClose();
   };
