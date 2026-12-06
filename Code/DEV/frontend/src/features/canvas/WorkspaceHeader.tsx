@@ -108,7 +108,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   return (
     <div className="bg-[var(--glass-bg)]/40 border-b border-[var(--border-subtle)] px-2.5 sm:px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 relative z-30">
       {/* Left: Sidebar Toggle + EduOS Brand + Workspace Title */}
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex items-center gap-2 min-w-0 flex-1">
         {appControls && (
           <button
             type="button"
@@ -185,7 +185,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
             </button>
 
             {isSessionOpen && (
-              <div className="absolute right-0 mt-2 w-72 p-3.5 rounded-2xl bg-[var(--card-bg)] backdrop-blur-2xl border border-[var(--border-subtle)] shadow-2xl z-[120] space-y-3 animate-fade-in">
+              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-1.5rem)] p-3.5 rounded-2xl bg-[var(--card-bg)] backdrop-blur-2xl border border-[var(--border-subtle)] shadow-2xl z-[120] space-y-3 animate-fade-in">
                 {/* Room No / Active Session Header */}
                 <div className="p-2.5 rounded-xl bg-[var(--input-bg)]/80 border border-[var(--border-subtle)] flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">

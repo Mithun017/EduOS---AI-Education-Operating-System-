@@ -155,14 +155,35 @@
     background-color: var(--bg-app) !important;
     background-image: var(--bg-gradient) !important;
     color: var(--text-primary) !important;
-    transition: background 0.3s ease, color 0.3s ease;
+    transition: background 0.25s ease, color 0.25s ease;
     height: 100vh !important;
+    height: 100dvh !important;
     max-height: 100vh !important;
-    width: 100vw !important;
+    max-height: 100dvh !important;
+    width: 100% !important;
+    max-width: 100vw !important;
     margin: 0 !important;
     padding: 0 !important;
     overflow: hidden !important;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
     @apply antialiased font-sans;
+  }
+
+  .overflow-y-auto,
+  .overflow-x-auto {
+    scroll-behavior: smooth;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 
   /* Custom theme-aware scrollbar */

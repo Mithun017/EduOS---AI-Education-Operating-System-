@@ -4,7 +4,7 @@ import * as math from 'mathjs';
 import { X, GripHorizontal, Minus, Plus, Edit3, Crop, Wand2, Send } from 'lucide-react';
 import mammoth from 'mammoth';
 import { useEduOSStore } from '../../store/store';
-import { ShapeToolbar, type AnalysisToolKind } from './ShapeToolbar';
+import { ShapeToolbar, type AnalysisToolKind, type EraserMode } from './ShapeToolbar';
 import { FormulaConfirmDialog } from './FormulaConfirmDialog';
 import { SaveCanvasModal } from './SaveCanvasModal';
 import { SecondBrainGraphModal } from './SecondBrainGraphModal';
@@ -112,105 +112,37 @@ const buildPlotCardFromExpression = (
   };
 };
 
-const wrapSolutionLines = (rawText: string, maxChars = 60): string[] => {
-  const blocks = (rawText || '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const out: string[] = [];
-  for (const block of blocks) {
-    if (block.length <= maxChars) {
-      out.push(block);
-      continue;
-    }
-    const words = block.split(/\s+/);
-    let line = '';
-    for (const w of words) {
-      if (!line) {
-        line = w;
-      } else if (line.length + 1 + w.length <= maxChars) {
-        line += ` ${w}`;
-      } else {
-        out.push(line);
-        line = w;
-      }
-    }
-    if (line) out.push(line);
-  }
-  return out.slice(0, 18);
-};
-
-const buildMathSolutionBoardObjects = (
+const buildMathSolutionCard = (
   heading: string,
   answerText: string,
-  targetBox: { x: number; y: number; w: number; h: number },
-  startOrderIndex: number,
-  color: string
-): CanvasObject[] => {
-  const lines = wrapSolutionLines(answerText, 58);
-  const boxW = Math.max(targetBox.w, 480);
-  const lineH = 24;
-  const boxH = Math.max(220, 74 + lines.length * lineH + 22);
-  const x = targetBox.x;
-  const y = targetBox.y;
-  const styleJson = JSON.stringify({ color, width: 2, source: 'ai' });
-
-  const out: CanvasObject[] = [
-    {
-      id: `obj-${crypto.randomUUID()}`,
-      type: 'shape',
-      recognized_as: 'rectangle',
-      geometry_json: JSON.stringify({ x, y, w: boxW, h: boxH }),
-      style_json: styleJson,
-      order_index: startOrderIndex,
-    },
-    {
-      id: `obj-${crypto.randomUUID()}`,
-      type: 'text',
-      geometry_json: JSON.stringify({
-        x: x + 18,
-        y: y + 32,
-        w: boxW - 36,
-        h: 24,
-        text: heading.slice(0, 68),
-        fontSize: 16,
-      }),
-      style_json: JSON.stringify({ color: '#38BDF8', width: 2, source: 'ai' }),
-      order_index: startOrderIndex + 1,
-    },
-    {
-      id: `obj-${crypto.randomUUID()}`,
-      type: 'shape',
-      recognized_as: 'line',
-      geometry_json: JSON.stringify({ x1: x + 14, y1: y + 46, x2: x + boxW - 14, y2: y + 46 }),
-      style_json: JSON.stringify({ color: '#38BDF8', width: 1.5, source: 'ai' }),
-      order_index: startOrderIndex + 2,
-    },
-  ];
-
-  lines.forEach((line, idx) => {
-    const isFinal = /^(final\s*)?answer\s*[:=]/i.test(line) || /^result\s*[:=]/i.test(line);
-    out.push({
-      id: `obj-${crypto.randomUUID()}`,
-      type: 'text',
-      geometry_json: JSON.stringify({
-        x: x + 20,
-        y: y + 72 + idx * lineH,
-        w: boxW - 40,
-        h: lineH,
-        text: line,
-        fontSize: isFinal ? 15 : 14,
-      }),
-      style_json: JSON.stringify({
-        color: isFinal ? '#34D399' : color,
-        width: 2,
-        source: 'ai',
-      }),
-      order_index: startOrderIndex + 3 + idx,
-    });
-  });
-
-  return out;
+  boardSummary: string | null,
+  keyPoints: string[],
+  plottableExpression: string | null,
+  plotTitle: string | null,
+  x: number,
+  y: number,
+  orderIndex: number
+): CanvasObject => {
+  const safeY = Math.max(96, y);
+  return {
+    id: `obj-${crypto.randomUUID()}`,
+    type: 'formula',
+    geometry_json: JSON.stringify({
+      card_type: 'ocr_note',
+      content_type: 'math_solution',
+      title: heading,
+      transcription: answerText,
+      board_summary: boardSummary,
+      key_points: keyPoints,
+      plottable_expression: plottableExpression,
+      plot_title: plotTitle,
+      x,
+      y: safeY,
+      w: 540,
+      h: 410,
+    }),
+    order_index: orderIndex,
+  };
 };
 
 const scaleSvgPathD = (d: string, scale: number, ox: number, oy: number): string => {
@@ -440,6 +372,12 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   // Active drawing state & customization options
   const [activeTool, setActiveTool] = useState<'pen' | 'eraser' | 'lasso' | 'select'>('pen');
+  const [eraserMode, setEraserMode] = useState<EraserMode>('stroke');
+  const [eraserHoverPt, setEraserHoverPt] = useState<Point | null>(null);
+  const [eraseCropStart, setEraseCropStart] = useState<Point | null>(null);
+  const [eraseCropEnd, setEraseCropEnd] = useState<Point | null>(null);
+  const [eraseLoopPoints, setEraseLoopPoints] = useState<Point[]>([]);
+  const eraseDirtyRef = useRef(false);
   const [canvasMode, setCanvasMode] = useState<'writing' | 'drawing'>('writing');
   const [strokeColor, setStrokeColor] = useState<string>('#D6C8DF');
   const [strokeWidth, setStrokeWidth] = useState<number>(4);
@@ -1384,7 +1322,15 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       setSelectedObjectIds(new Set());
     } else if (activeTool === 'eraser') {
       setIsDrawing(true);
-      eraseAtPoint(coord);
+      if (eraserMode === 'crop') {
+        setEraseCropStart(coord);
+        setEraseCropEnd(coord);
+      } else if (eraserMode === 'freehand') {
+        setEraseLoopPoints([coord]);
+      } else {
+        eraseDirtyRef.current = false;
+        eraseAtPoint(coord);
+      }
     } else if (activeTool === 'pen') {
       setIsDrawing(true);
       setCurrentPoints([coord]);
@@ -1440,6 +1386,11 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     }
 
     const coord = getCoordinatesFromEvent(e);
+    if (activeTool === 'eraser' && !pendingCropTool && !pendingDrawAreaForDo) {
+      setEraserHoverPt(coord);
+    } else if (eraserHoverPt) {
+      setEraserHoverPt(null);
+    }
 
     if ((pendingCropTool || pendingDrawAreaForDo) && cropStart) {
       setCropEnd(coord);
@@ -1504,7 +1455,13 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           }));
         }
       } else if (activeTool === 'eraser') {
-        eraseAtPoint(coord);
+        if (eraserMode === 'crop' && eraseCropStart) {
+          setEraseCropEnd(coord);
+        } else if (eraserMode === 'freehand') {
+          setEraseLoopPoints((prev) => [...prev, coord]);
+        } else {
+          eraseAtPoint(coord);
+        }
       }
     }
   };
@@ -1585,7 +1542,29 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     } else if (isDrawing) {
       setIsDrawing(false);
 
-      if (activeTool === 'pen' && currentPoints.length > 1) {
+      if (activeTool === 'eraser') {
+        if (eraserMode === 'crop' && eraseCropStart) {
+          const endPt = eraseCropEnd || getCoordinatesFromEvent(e);
+          const minX = Math.min(eraseCropStart.x, endPt.x);
+          const maxX = Math.max(eraseCropStart.x, endPt.x);
+          const minY = Math.min(eraseCropStart.y, endPt.y);
+          const maxY = Math.max(eraseCropStart.y, endPt.y);
+          setEraseCropStart(null);
+          setEraseCropEnd(null);
+          if (maxX - minX >= 6 && maxY - minY >= 6) {
+            eraseInsideRect(minX, minY, maxX, maxY);
+          }
+        } else if (eraserMode === 'freehand') {
+          const loopPts = eraseLoopPoints;
+          setEraseLoopPoints([]);
+          if (loopPts.length >= 3) {
+            eraseInsidePolygon(loopPts);
+          }
+        } else if (eraseDirtyRef.current) {
+          eraseDirtyRef.current = false;
+          pushToHistory(objectsRef.current || objects);
+        }
+      } else if (activeTool === 'pen' && currentPoints.length > 1) {
         let objectType: 'stroke' | 'shape' = 'stroke';
         let geomData: any = currentPoints;
         let shapeName: string | null = null;
@@ -1655,57 +1634,220 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
     }
     setIsDrawing(false);
     setCurrentPoints([]);
+    setEraseCropStart(null);
+    setEraseCropEnd(null);
+    setEraseLoopPoints([]);
+    eraseDirtyRef.current = false;
   };
 
-  // Erasing function
-  const eraseAtPoint = (point: Point) => {
-    const eraseRadius = 15;
-    const remainingObjects = objects.filter(obj => {
+  // Geometric helpers for Rub, Stroke, Big Brush, Area Crop & Freehand Loop Erasers
+  const pointInPolygon = (pt: Point, poly: Point[]): boolean => {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i].x, yi = poly[i].y;
+      const xj = poly[j].x, yj = poly[j].y;
+      const intersect = ((yi > pt.y) !== (yj > pt.y)) &&
+        (pt.x < ((xj - xi) * (pt.y - yi)) / ((yj - yi) || 1e-9) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  };
+
+  const splitStrokeByPredicate = (
+    rawPoints: Point[],
+    shouldErasePoint: (p: Point) => boolean
+  ): Point[][] => {
+    const segments: Point[][] = [];
+    let current: Point[] = [];
+    for (const p of rawPoints) {
+      if (shouldErasePoint(p)) {
+        if (current.length >= 2) segments.push(current);
+        current = [];
+      } else {
+        current.push(p);
+      }
+    }
+    if (current.length >= 2) segments.push(current);
+    return segments;
+  };
+
+  const applyEraserFilter = (
+    sourceObjs: CanvasObject[],
+    shouldErasePoint: (p: Point) => boolean,
+    wholeStrokeErase: boolean,
+    shouldEraseShapeOrText: (obj: CanvasObject, geom: any) => boolean
+  ): { nextObjects: CanvasObject[]; changed: boolean } => {
+    let changed = false;
+    const nextObjects: CanvasObject[] = [];
+
+    for (const obj of sourceObjs) {
       if (obj.type === 'stroke') {
         const rawPoints: Point[] = JSON.parse(obj.geometry_json);
-        // Keep stroke only if no point is within eraser radius
-        return !rawPoints.some(p => Math.hypot(p.x - point.x, p.y - point.y) < eraseRadius);
-      } else if (obj.type === 'shape') {
-        const geom = JSON.parse(obj.geometry_json);
-        if (obj.recognized_as === 'circle') {
-          return Math.hypot(geom.cx - point.x, geom.cy - point.y) > Math.max(eraseRadius, geom.r || 0);
-        } else if (obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') {
-          const pad = 12;
-          return !(
-            point.x >= (geom.x || 0) - pad &&
-            point.x <= (geom.x || 0) + (geom.w || 0) + pad &&
-            point.y >= (geom.y || 0) - pad &&
-            point.y <= (geom.y || 0) + (geom.h || 0) + pad
-          );
-        } else if (obj.recognized_as === 'line' || obj.recognized_as === 'arrow') {
-          const lx = (geom.x1 + geom.x2) / 2;
-          const ly = (geom.y1 + geom.y2) / 2;
-          return Math.hypot(lx - point.x, ly - point.y) > Math.max(eraseRadius, Math.hypot(geom.x2 - geom.x1, geom.y2 - geom.y1) * 0.45);
-        } else if (obj.recognized_as === 'path') {
-          return Math.hypot((geom.x || 0) + (geom.w || 120) / 2 - point.x, (geom.y || 0) + (geom.h || 100) / 2 - point.y) > 45;
+        if (wholeStrokeErase) {
+          if (rawPoints.some(shouldErasePoint)) {
+            changed = true;
+            continue;
+          }
+          nextObjects.push(obj);
+        } else {
+          const anyErased = rawPoints.some(shouldErasePoint);
+          if (!anyErased) {
+            nextObjects.push(obj);
+            continue;
+          }
+          changed = true;
+          const segments = splitStrokeByPredicate(rawPoints, shouldErasePoint);
+          segments.forEach((seg, segIdx) => {
+            nextObjects.push({
+              ...obj,
+              id: segIdx === 0 ? obj.id : `obj-${crypto.randomUUID()}`,
+              geometry_json: JSON.stringify(seg),
+            });
+          });
         }
-      } else if (obj.type === 'text') {
-        const geom = JSON.parse(obj.geometry_json);
-        const tw = geom.w || 120;
-        const th = geom.h || 24;
-        return !(point.x >= (geom.x || 0) - 8 && point.x <= (geom.x || 0) + tw && point.y >= (geom.y || 0) - th && point.y <= (geom.y || 0) + 12);
-      } else if (obj.type === 'formula') {
-        // Bounding box erase for graphs
-        const geom = JSON.parse(obj.geometry_json);
-        const gx = geom.x || 150;
-        const gy = geom.y || 150;
-        return Math.hypot(gx + 150 - point.x, gy + 100 - point.y) > 150;
+      } else {
+        try {
+          const geom = JSON.parse(obj.geometry_json);
+          if (shouldEraseShapeOrText(obj, geom)) {
+            changed = true;
+            continue;
+          }
+        } catch { }
+        nextObjects.push(obj);
       }
-      return true;
-    });
+    }
 
-    if (remainingObjects.length !== objects.length) {
-      pushToHistory(remainingObjects);
+    return { nextObjects, changed };
+  };
+
+  const eraseWithPointTest = (point: Point, eraseRadius: number, wholeStroke: boolean) => {
+    const source = objectsRef.current || objects;
+    const hitPt = (p: Point) => Math.hypot(p.x - point.x, p.y - point.y) < eraseRadius;
+    const { nextObjects, changed } = applyEraserFilter(
+      source,
+      hitPt,
+      wholeStroke,
+      (obj, geom) => {
+        if (obj.type === 'shape') {
+          if (obj.recognized_as === 'circle') {
+            return Math.hypot(geom.cx - point.x, geom.cy - point.y) <= Math.max(eraseRadius, geom.r || 0);
+          }
+          if (obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') {
+            const pad = 12;
+            return (
+              point.x >= (geom.x || 0) - pad &&
+              point.x <= (geom.x || 0) + (geom.w || 0) + pad &&
+              point.y >= (geom.y || 0) - pad &&
+              point.y <= (geom.y || 0) + (geom.h || 0) + pad
+            );
+          }
+          if (obj.recognized_as === 'line' || obj.recognized_as === 'arrow') {
+            const lx = (geom.x1 + geom.x2) / 2;
+            const ly = (geom.y1 + geom.y2) / 2;
+            return Math.hypot(lx - point.x, ly - point.y) <= Math.max(eraseRadius, Math.hypot(geom.x2 - geom.x1, geom.y2 - geom.y1) * 0.45);
+          }
+          if (obj.recognized_as === 'path') {
+            return Math.hypot((geom.x || 0) + (geom.w || 120) / 2 - point.x, (geom.y || 0) + (geom.h || 100) / 2 - point.y) <= Math.max(45, eraseRadius);
+          }
+        } else if (obj.type === 'text') {
+          const tw = geom.w || 120;
+          const th = geom.h || 24;
+          return point.x >= (geom.x || 0) - 8 && point.x <= (geom.x || 0) + tw && point.y >= (geom.y || 0) - th && point.y <= (geom.y || 0) + 12;
+        } else if (obj.type === 'formula' && wholeStroke) {
+          const gx = geom.x || 150;
+          const gy = geom.y || 150;
+          return Math.hypot(gx + 150 - point.x, gy + 100 - point.y) <= 150;
+        }
+        return false;
+      }
+    );
+
+    if (changed) {
+      objectsRef.current = nextObjects;
+      setObjects(nextObjects);
+      eraseDirtyRef.current = true;
+    }
+  };
+
+  const eraseAtPoint = (point: Point) => {
+    if (eraserMode === 'precision') {
+      eraseWithPointTest(point, 13, false);
+    } else if (eraserMode === 'big') {
+      eraseWithPointTest(point, 48, false);
+    } else {
+      eraseWithPointTest(point, 16, true);
+    }
+  };
+
+  const eraseInsideRect = (minX: number, minY: number, maxX: number, maxY: number) => {
+    const source = objectsRef.current || objects;
+    const hitPt = (p: Point) => p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY;
+    const { nextObjects, changed } = applyEraserFilter(
+      source,
+      hitPt,
+      false,
+      (obj, geom) => {
+        if (obj.type === 'shape') {
+          if (obj.recognized_as === 'circle') {
+            return geom.cx + (geom.r || 0) >= minX && geom.cx - (geom.r || 0) <= maxX && geom.cy + (geom.r || 0) >= minY && geom.cy - (geom.r || 0) <= maxY;
+          }
+          if (obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') {
+            return (geom.x || 0) + (geom.w || 0) >= minX && (geom.x || 0) <= maxX && (geom.y || 0) + (geom.h || 0) >= minY && (geom.y || 0) <= maxY;
+          }
+          if (obj.recognized_as === 'line' || obj.recognized_as === 'arrow') {
+            return (hitPt({ x: geom.x1, y: geom.y1 }) || hitPt({ x: geom.x2, y: geom.y2 }));
+          }
+          if (obj.recognized_as === 'path') {
+            return hitPt({ x: (geom.x || 0) + (geom.w || 120) / 2, y: (geom.y || 0) + (geom.h || 100) / 2 });
+          }
+        } else if (obj.type === 'text') {
+          return (geom.x || 0) + (geom.w || 120) >= minX && (geom.x || 0) <= maxX && (geom.y || 0) >= minY && (geom.y || 0) - (geom.h || 24) <= maxY;
+        }
+        return false;
+      }
+    );
+    if (changed) {
+      pushToHistory(nextObjects);
+    }
+  };
+
+  const eraseInsidePolygon = (poly: Point[]) => {
+    const source = objectsRef.current || objects;
+    const hitPt = (p: Point) => pointInPolygon(p, poly);
+    const { nextObjects, changed } = applyEraserFilter(
+      source,
+      hitPt,
+      false,
+      (obj, geom) => {
+        if (obj.type === 'shape') {
+          if (obj.recognized_as === 'circle') return hitPt({ x: geom.cx, y: geom.cy });
+          if (obj.recognized_as === 'rectangle' || obj.recognized_as === 'logic_gate') {
+            return hitPt({ x: (geom.x || 0) + (geom.w || 0) / 2, y: (geom.y || 0) + (geom.h || 0) / 2 });
+          }
+          if (obj.recognized_as === 'line' || obj.recognized_as === 'arrow') {
+            return hitPt({ x: (geom.x1 + geom.x2) / 2, y: (geom.y1 + geom.y2) / 2 });
+          }
+          if (obj.recognized_as === 'path') {
+            return hitPt({ x: (geom.x || 0) + (geom.w || 120) / 2, y: (geom.y || 0) + (geom.h || 100) / 2 });
+          }
+        } else if (obj.type === 'text') {
+          return hitPt({ x: (geom.x || 0) + (geom.w || 80) / 2, y: (geom.y || 0) - 8 });
+        }
+        return false;
+      }
+    );
+    if (changed) {
+      pushToHistory(nextObjects);
     }
   };
 
   const getObjectsInBounds = (bounds: { minX: number; minY: number; maxX: number; maxY: number }): CanvasObject[] => {
-    const { minX, minY, maxX, maxY } = bounds;
+    // Forgiving padding catches small edge strokes like integral limits (0, 1), exponents, or minus signs
+    const hitPad = 28;
+    const minX = bounds.minX - hitPad;
+    const minY = bounds.minY - hitPad;
+    const maxX = bounds.maxX + hitPad;
+    const maxY = bounds.maxY + hitPad;
     return objects.filter((obj) => {
       try {
         const g = JSON.parse(obj.geometry_json);
@@ -1762,8 +1904,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         maxX = cropBounds.maxX;
         maxY = cropBounds.maxY;
         hasValidPoints = true;
-      } else {
-        targetObjs.forEach(obj => {
+      }
+      targetObjs.forEach(obj => {
         if (obj.type === 'stroke') {
           try {
             const pts: Point[] = JSON.parse(obj.geometry_json);
@@ -1817,20 +1959,19 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
           } catch { }
         }
       });
-      }
 
-      const padding = cropBounds ? 16 : 48;
+      const padding = cropBounds ? 40 : 48;
       const contentW = hasValidPoints ? Math.max(240, (maxX - minX) + padding * 2) : 800;
       const contentH = hasValidPoints ? Math.max(180, (maxY - minY) + padding * 2) : 600;
       const offsetX = hasValidPoints ? minX - padding : 0;
       const offsetY = hasValidPoints ? minY - padding : 0;
 
-      // Proportionally fit into 1280x1280 without clipping wide/tall drawings
-      const maxDim = 1280;
-      const scale = Math.min(1.5, maxDim / Math.max(contentW, contentH));
+      // High-res PNG up to 1536px so small limits (0, 1), exponents & subscripts stay crisp
+      const maxDim = 1536;
+      const scale = Math.min(2.0, maxDim / Math.max(contentW, contentH));
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(320, Math.round(contentW * scale));
-      canvas.height = Math.max(220, Math.round(contentH * scale));
+      canvas.width = Math.max(360, Math.round(contentW * scale));
+      canvas.height = Math.max(240, Math.round(contentH * scale));
       const ctx = canvas.getContext('2d');
       if (!ctx) return undefined;
 
@@ -1842,17 +1983,17 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
       targetObjs.forEach(obj => {
         const style = obj.style_json ? (() => { try { return JSON.parse(obj.style_json); } catch { return {}; } })() : {};
-        const strokeSize = Math.max(4, Math.min(style.width || 5, 16));
+        const strokeSize = Math.max(3, Math.min(style.width || 4, 14));
 
         if (obj.type === 'stroke') {
           try {
             const pts: Point[] = JSON.parse(obj.geometry_json);
             if (Array.isArray(pts) && pts.length > 0) {
               const outline = getStroke(pts.map(p => [p.x - offsetX, p.y - offsetY]), {
-                size: strokeSize + 2,
-                thinning: 0.35,
-                smoothing: 0.5,
-                streamline: 0.5
+                size: strokeSize + 1,
+                thinning: 0.3,
+                smoothing: 0.45,
+                streamline: 0.45
               });
               if (outline.length > 0) {
                 ctx.fillStyle = '#0F172A';
@@ -2165,19 +2306,19 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       }
       const rightX = Math.round(cropBounds.maxX + 48);
       if (rightX + 520 < vpWidth) {
-        return { x: rightX, y: Math.max(40, Math.round(cropBounds.minY)), w: 560, h: 320 };
+        return { x: rightX, y: Math.max(96, Math.round(cropBounds.minY)), w: 560, h: 360 };
       }
       return {
         x: Math.max(40, Math.round(cropBounds.minX)),
-        y: Math.round(cropBounds.maxY + 36),
+        y: Math.max(96, Math.round(cropBounds.maxY + 36)),
         w: 580,
-        h: 320,
+        h: 360,
       };
     }
 
     const scale = canvasScaleRef.current || 1;
     const logicalVpWidth = Math.max(480, Math.round((canvasRef.current?.getBoundingClientRect().width || viewportWidth) / scale));
-    const minRowY = Math.max(24, Math.round(scrollYRef.current / scale + 24));
+    const minRowY = Math.max(96, Math.round(scrollYRef.current / scale + 96));
 
     const isAiGeneratedObject = (o: CanvasObject): boolean => {
       try {
@@ -2384,7 +2525,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       // Always open the AI Do Result card neatly in the top-left of the current viewport
       const scale = canvasScaleRef.current || 1;
       const targetX = 24;
-      const targetY = Math.max(16, Math.round((scrollYRef.current + 16) / scale));
+      const targetY = Math.max(96, Math.round((scrollYRef.current + 96) / scale));
       const cardW = drawnCanvasObjects.length > 0 ? 430 : 520;
       const cardH = drawnCanvasObjects.length > 0 ? 330 : 390;
 
@@ -2472,14 +2613,16 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       const strokesJson = targetObjs.length > 0 ? JSON.stringify(targetObjs) : undefined;
 
       const structuredPrompt = [
-        `Math Assist request${trimmedFormula ? ` for "${trimmedFormula}"` : ''}: ${trimmedPrompt}.`,
-        'Return a clean, properly defined step-by-step mathematical solution formatted across clear lines:',
-        'Given: <known problem/equation>',
-        'Step 1: <first step>',
-        'Step 2: <next step>',
-        'Answer: <final solved result>',
+        `Math Assist request: ${trimmedPrompt}.`,
+        'CRITICAL: Inspect the attached whiteboard image FIRST as ground truth for every tiny handwritten mark—especially integral limits (e.g. lower bound 0 and upper bound 1 on ∫₀¹), summation bounds, limits, exponents, subscripts, minus signs, and differentials (dx).',
+        trimmedFormula ? `OCR text hint (verify carefully against the image; fix any missed bounds/subscripts): "${trimmedFormula}"` : '',
+        'Return a clear, properly defined step-by-step mathematical solution formatted across clean lines:',
+        'Given: <exact problem/expression including any limits or bounds>',
+        'Step 1: <first rule / substitution>',
+        'Step 2: <evaluation / simplification / applying limits if definite>',
+        'Answer: <exact final simplified numeric or symbolic answer>',
         'Use clean plain text and Unicode math symbols only (no markdown **, *, #, or backticks).',
-      ].join('\n');
+      ].filter(Boolean).join('\n');
 
       const data = await askAboutCanvas(user?.token || '', {
         question: structuredPrompt,
@@ -2492,27 +2635,31 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
       });
 
       const cleanAnswer = sanitizeAiText(data.answer) || 'Unable to compute solution from selection.';
+      const cleanSummary = sanitizeAiText(data.board_summary) || null;
+      const cleanKeys = (data.key_points || []).map((p) => sanitizeAiText(p)).filter(Boolean);
       const drawBox = resolveAiDrawBox(currentObjs, cropBounds, undefined, overrideObjs);
-      const solutionStrokeColor = strokeColor === '#0F172A' ? '#0F172A' : '#E2E8F0';
-      const heading = trimmedFormula ? `Math Assist: ${trimmedFormula}` : 'Math Assist Solution';
-
-      const boardSolutionObjs = buildMathSolutionBoardObjects(
-        heading,
+      const displayProblem = cleanSummary || trimmedFormula || 'Solved Problem';
+      const solutionCard = buildMathSolutionCard(
+        displayProblem,
         cleanAnswer,
-        drawBox,
-        currentObjs.length,
-        solutionStrokeColor
+        cleanSummary,
+        cleanKeys,
+        data.plottable_expression?.trim() || null,
+        sanitizeAiText(data.plot_title) || trimmedFormula || null,
+        drawBox.x,
+        drawBox.y,
+        currentObjs.length
       );
 
-      let nextObjects = [...currentObjs, ...boardSolutionObjs];
+      let nextObjects = [...currentObjs, solutionCard];
       const wants3D = /\b3d\b|\bz\s*=|\bx,\s*y\b/i.test(`${trimmedPrompt} ${trimmedFormula}`);
       const plotExpr = data.plottable_expression?.trim() || (buildPlotCardFromExpression(trimmedFormula, trimmedFormula, 0, 0, 0) ? trimmedFormula : null);
-      if (plotExpr && (wants3D || /\b(plot|graph|curve|solve|root|derivative|integral)\b/i.test(trimmedPrompt))) {
+      if (plotExpr && (wants3D || /\b(plot|graph|curve|3d|surface)\b/i.test(trimmedPrompt))) {
         const plotCard = buildPlotCardFromExpression(
           plotExpr,
           sanitizeAiText(data.plot_title) || trimmedFormula || `y = ${plotExpr}`,
-          drawBox.x + Math.max(drawBox.w, 480) + 24,
-          drawBox.y,
+          drawBox.x + 564,
+          Math.max(96, drawBox.y),
           nextObjects.length,
           wants3D ? '3d' : undefined
         );
@@ -2971,6 +3118,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
   return (
     <div
+      data-canvas-board="true"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         e.preventDefault();
@@ -3033,11 +3181,12 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
 
       {/* Top Floating Toolbar (Hidden for Students in Read-Only Live View) */}
       {(viewMode === 'teacher' || roomRole !== 'student') && (
-        <div className="absolute top-4 left-1/2 transform -translate-x-1/2 z-50 max-w-[95%] flex justify-center pointer-events-none overflow-visible">
-          <div className="pointer-events-auto overflow-visible">
-            <ShapeToolbar
+        <div className="absolute inset-0 z-50 pointer-events-none overflow-visible">
+          <ShapeToolbar
               activeTool={activeTool}
               setActiveTool={setActiveTool}
+              eraserMode={eraserMode}
+              setEraserMode={setEraserMode}
               canvasMode={canvasMode}
               setCanvasMode={setCanvasMode}
               strokeColor={strokeColor}
@@ -3065,7 +3214,6 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
               onUploadFile={handleUploadFileToCanvas}
               hasSelection={selectedObjectIds.size > 0}
             />
-          </div>
         </div>
       )}
 
@@ -3127,6 +3275,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
+        onPointerLeave={() => setEraserHoverPt(null)}
         onWheel={(e) => {
           if (e.ctrlKey) return;
           if (Math.abs(e.deltaY) > 0) {
@@ -3693,12 +3842,20 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                         <div className="flex items-center gap-2">
                           <GripHorizontal className="w-4 h-4 opacity-70 text-[var(--accent-primary)]" />
                           <span className="text-xs font-extrabold text-[var(--accent-primary)] tracking-wider uppercase">
-                            {geom.content_type === 'ai_do' ? '✨ AI DO RESULT' : '✍️ SMART BOARD NOTE'}
+                            {geom.content_type === 'math_solution'
+                              ? '🧮 MATH ASSIST SOLUTION'
+                              : geom.content_type === 'ai_do'
+                                ? '✨ AI DO RESULT'
+                                : '✍️ SMART BOARD NOTE'}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
                           <span className="text-[10px] font-mono font-bold text-[var(--accent-primary)] bg-[var(--accent-primary-soft)] px-2 py-0.5 rounded-lg border border-[var(--border-subtle)]">
-                            {geom.content_type === 'ai_do' ? 'custom prompt' : (geom.content_type || 'recognized')}
+                            {geom.content_type === 'math_solution'
+                              ? 'drag to move'
+                              : geom.content_type === 'ai_do'
+                                ? 'custom prompt'
+                                : (geom.content_type || 'recognized')}
                           </span>
                           <button
                             onClick={(e) => {
@@ -3725,9 +3882,39 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
                           )}
                         </div>
                         {geom.transcription && geom.transcription !== geom.title && (
-                          <div className="text-[var(--text-primary)] whitespace-pre-wrap leading-relaxed bg-[var(--card-bg)] p-3 rounded-xl border border-[var(--border-subtle)] text-[12px]">
-                            {sanitizeAiText(geom.transcription)}
-                          </div>
+                          geom.content_type === 'math_solution' ? (
+                            <div className="space-y-2">
+                              {sanitizeAiText(geom.transcription)
+                                .split(/\r?\n/)
+                                .map((l: string) => l.trim())
+                                .filter(Boolean)
+                                .map((line: string, idx: number) => {
+                                  const isAnswer = /^(final\s*)?answer\s*[:=]|^result\s*[:=]/i.test(line);
+                                  const isGiven = /^given\s*[:=]/i.test(line);
+                                  const isStep = /^step\s*\d+\s*[:=]/i.test(line);
+                                  return (
+                                    <div
+                                      key={idx}
+                                      className={`px-3 py-2 rounded-xl border text-[13px] leading-relaxed select-text ${
+                                        isAnswer
+                                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400 font-bold'
+                                          : isGiven
+                                            ? 'bg-[var(--accent-primary-soft)] border-[var(--accent-primary)]/40 text-[var(--text-primary)] font-semibold'
+                                            : isStep
+                                              ? 'bg-[var(--card-bg)] border-[var(--border-subtle)] text-[var(--text-primary)]'
+                                              : 'bg-[var(--card-bg)]/70 border-[var(--border-subtle)] text-[var(--text-primary)]'
+                                      }`}
+                                    >
+                                      {line}
+                                    </div>
+                                  );
+                                })}
+                            </div>
+                          ) : (
+                            <div className="text-[var(--text-primary)] whitespace-pre-wrap leading-relaxed bg-[var(--card-bg)] p-3 rounded-xl border border-[var(--border-subtle)] text-[12px]">
+                              {sanitizeAiText(geom.transcription)}
+                            </div>
+                          )
                         )}
                         {geom.latex && (
                           <div className="text-[11px] font-mono text-[var(--accent-primary)] bg-[var(--accent-primary-soft)] px-2.5 py-1.5 rounded-lg">
@@ -4217,6 +4404,48 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ conversationId = n
             strokeDasharray="6 4"
           />
         )}
+
+        {/* Eraser Area Crop Box Preview */}
+        {activeTool === 'eraser' && eraserMode === 'crop' && eraseCropStart && eraseCropEnd && (
+          <rect
+            x={Math.min(eraseCropStart.x, eraseCropEnd.x)}
+            y={Math.min(eraseCropStart.y, eraseCropEnd.y)}
+            width={Math.abs(eraseCropStart.x - eraseCropEnd.x)}
+            height={Math.abs(eraseCropStart.y - eraseCropEnd.y)}
+            fill="rgba(244, 63, 94, 0.14)"
+            stroke="#FB7185"
+            strokeWidth={2}
+            strokeDasharray="6 4"
+          />
+        )}
+
+        {/* Eraser Pencil Loop Freehand Selection Preview */}
+        {activeTool === 'eraser' && eraserMode === 'freehand' && eraseLoopPoints.length > 1 && (
+          <polygon
+            points={eraseLoopPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
+            fill="rgba(244, 63, 94, 0.14)"
+            stroke="#FB7185"
+            strokeWidth={2}
+            strokeDasharray="5 4"
+            strokeLinejoin="round"
+          />
+        )}
+
+        {/* Eraser Brush Cursor Ring (Point Rub, Stroke, Big Brush) */}
+        {activeTool === 'eraser' &&
+          eraserHoverPt &&
+          (eraserMode === 'precision' || eraserMode === 'stroke' || eraserMode === 'big') && (
+            <circle
+              cx={eraserHoverPt.x}
+              cy={eraserHoverPt.y}
+              r={eraserMode === 'big' ? 48 : eraserMode === 'precision' ? 13 : 16}
+              fill="rgba(244, 63, 94, 0.08)"
+              stroke="#FB7185"
+              strokeWidth={1.5}
+              strokeDasharray={eraserMode === 'stroke' ? '3 3' : undefined}
+              pointerEvents="none"
+            />
+          )}
         </g>
       </svg>
 

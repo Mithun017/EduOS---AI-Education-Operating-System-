@@ -15,7 +15,8 @@ import {
   PlusCircle,
   Trash2,
   History,
-  FolderOpen
+  FolderOpen,
+  X
 } from 'lucide-react';
 
 function App() {
@@ -38,7 +39,9 @@ function App() {
     roomWsSend
   } = useEduOSStore();
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
   const [isEndClassModalOpen, setIsEndClassModalOpen] = useState(false);
@@ -326,7 +329,7 @@ function App() {
   };
 
   return (
-    <div className="flex flex-col h-screen max-h-screen w-screen max-w-[100vw] overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)] transition-colors duration-300">
+    <div className="flex flex-col h-dvh max-h-dvh w-full max-w-[100vw] overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)] transition-colors duration-300">
       {/* Main Workspace Layout (full height; all controls merged into workspace top bar) */}
       <main className="flex-1 flex overflow-hidden p-2 sm:p-3 gap-2 md:gap-3 transition-all duration-300 relative min-h-0">
         {/* Mobile Backdrop Overlay */}
@@ -352,17 +355,27 @@ function App() {
                 <History size={16} />
                 <h4 className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-primary)]">Canvas History</h4>
               </div>
-              <button
-                onClick={() => {
-                  loadCanvasSession({ id: 'blank', title: 'New Canvas', timestamp: '', objects: [], objectCount: 0 });
-                  if (window.innerWidth < 768) setSidebarOpen(false);
-                }}
-                className="flex items-center gap-1 px-2 py-1 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--text-inverse)] rounded-lg text-[10px] font-bold transition-all cursor-pointer shadow-xs"
-                title="Start fresh blank canvas"
-              >
-                <PlusCircle size={12} />
-                <span>New Canvas</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => {
+                    loadCanvasSession({ id: 'blank', title: 'New Canvas', timestamp: '', objects: [], objectCount: 0 });
+                    if (window.innerWidth < 768) setSidebarOpen(false);
+                  }}
+                  className="flex items-center gap-1 px-2 py-1 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--text-inverse)] rounded-lg text-[10px] font-bold transition-all cursor-pointer shadow-xs"
+                  title="Start fresh blank canvas"
+                >
+                  <PlusCircle size={12} />
+                  <span>New Canvas</span>
+                </button>
+                <button
+                  onClick={() => setSidebarOpen(false)}
+                  className="md:hidden p-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] rounded-lg hover:bg-[var(--glass-bg)] transition-colors cursor-pointer"
+                  aria-label="Close Canvas History"
+                  title="Close"
+                >
+                  <X size={15} />
+                </button>
+              </div>
             </div>
 
             {/* Session History List */}

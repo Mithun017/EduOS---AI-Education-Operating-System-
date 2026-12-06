@@ -567,17 +567,20 @@ async def _run_vision_ocr(
         "Scientific Diagram Interpreter, and Multilingual Whiteboard Transcription Engine.\n"
         "You must read WHATEVER a human wrote or drew on the whiteboard with near-100% fidelity:\n"
         "1. Handwritten text in any style (neat, messy, cursive, slanted, multi-line notes, lists, abbreviations, greetings, or non-English scripts).\n"
-        "2. Mathematical, physics, and engineering notation (equations like 'A = B', 'y = 2x + 1', 'E = mc^2', fractions, integrals, matrices, Greek letters, inequalities, units).\n"
-        "3. Chemistry formulas, reactions, and molecular sketches (e.g. 'H2O', '2H2 + O2 -> 2H2O').\n"
-        "4. Hand-drawn 2D coordinate plots/curves (infer the mathematical expression if axes + curve are drawn).\n"
-        "5. Diagrams, flowcharts, circuits, geometry figures with labels, Venn diagrams, or tables (transcribe all labels AND relationships).\n\n"
+        "2. Mathematical, physics, and engineering notation (equations like 'A = B', 'y = 2x + 1', 'E = mc^2', fractions, definite/indefinite integrals, summations, limits, matrices, Greek letters, inequalities, units).\n"
+        "3. MICRO-STROKE & LIMIT PRECISION (CRITICAL): Scan closely above, below, top-right, and bottom-left of EVERY symbol for small handwritten strokes! Specifically:\n"
+        "   - Integral limits: inspect bottom-left/below AND top-right/above of '∫'. If there is a lower limit (like '0') and upper limit (like '1'), you MUST include BOTH bounds (e.g. '∫₀¹ x dx', transcription '∫ from 0 to 1 of x dx', latex '\\\\int_{0}^{1} x \\\\, dx') — NEVER drop bounds and misread a definite integral as indefinite!\n"
+        "   - Summation/product/limit bounds (∑_{i=0}^n, lim_{x->0}), superscript exponents (x², e^-x), subscripts (a₁, x₀), prime marks (f'(x)), minus signs (-), and decimal dots.\n"
+        "4. Chemistry formulas, reactions, and molecular sketches (e.g. 'H2O', '2H2 + O2 -> 2H2O').\n"
+        "5. Hand-drawn 2D coordinate plots/curves (infer the mathematical expression if axes + curve are drawn).\n"
+        "6. Diagrams, flowcharts, circuits, geometry figures with labels, Venn diagrams, or tables (transcribe all labels AND relationships).\n\n"
         "Return ONLY a single raw valid JSON object (no markdown fences) with these exact keys:\n"
         "{\n"
-        '  "formula_text": "Concise exact primary transcription, equation, or diagram title (e.g. \'A = B\', \'y = x^2 - 4x + 3\', \'Photosynthesis Light Reaction\')",\n'
+        '  "formula_text": "Concise exact primary transcription with ALL limits/exponents/subscripts preserved (e.g. \'∫₀¹ x dx\', \'A = B\', \'y = x^2 - 4x + 3\')",\n'
         '  "content_type": "One of: math_equation | handwritten_text | diagram | graph_plot | chemistry | table | mixed",\n'
-        '  "transcription": "Complete verbatim multi-line transcription of all text, labels, and equations visible",\n'
-        '  "latex": "Clean LaTeX string if math/chemistry/physics, otherwise null",\n'
-        '  "plottable_expression": "If and ONLY if it can be plotted as y = f(x) in mathjs (e.g. \'x^2 - 4*x + 3\', \'sin(x)\', \'2*x + 1\'), provide the right-hand-side expression; otherwise null (do NOT invent a plot for non-numeric text like \'A = B\' or words)",\n'
+        '  "transcription": "Complete verbatim multi-line transcription of all text, bounds, limits, labels, and equations visible",\n'
+        '  "latex": "Clean LaTeX string if math/chemistry/physics (including \\\\int_{a}^{b} bounds if present), otherwise null",\n'
+        '  "plottable_expression": "If and ONLY if it can be plotted as y = f(x) or z = f(x,y) in mathjs (e.g. \'x^2 - 4*x + 3\', \'sin(x)\', \'x^2 + y^2\'; for ∫_0^1 x dx use integrand \'x\'), provide the expression; otherwise null (do NOT invent a plot for non-numeric text like \'A = B\' or words)",\n'
         '  "summary": "1-2 clear sentences explaining what the human wrote or drew and its educational meaning",\n'
         '  "concepts": ["Up to 4 concise topic/concept keywords suitable for study or web search"],\n'
         '  "detected_language": "ISO code like \'en\', \'hi\', \'es\', or \'math\'"\n'
@@ -1801,10 +1804,13 @@ async def _analyze_canvas_before_do(
     vision_prompt = (
         "You are a precision whiteboard inspection engine.\n"
         "FIRST analyze everything written or drawn on the attached whiteboard image before generating any answer.\n"
-        "Carefully preserve the EXACT rows written by the user without inventing missing rows, and distinguish input columns from output columns (for example, 'A B ^ C' with rows 0 1 0 / 1 0 0 / 1 1 1 has 2 inputs ['A', 'B'], operator '^' = AND, output 'C', and 3 rows — NOT 4 rows).\n"
+        "MICRO-STROKE & MATH BOUND RULE: Carefully scan top, bottom, corners, superscripts, and subscripts around EVERY handwritten symbol! In particular:\n"
+        "- For integrals '∫', check below/bottom-left AND above/top-right for small limits (such as '0' and '1' -> definite integral '∫₀¹ ... dx'). NEVER drop small bounds or turn a definite integral into an indefinite integral.\n"
+        "- For summations, limits, exponents, subscripts, minus signs, decimals, and differential tails (dx, dt), transcribe every small stroke faithfully.\n"
+        "- Carefully preserve the EXACT rows written by the user without inventing missing rows, and distinguish input columns from output columns (for example, 'A B ^ C' with rows 0 1 0 / 1 0 0 / 1 1 1 has 2 inputs ['A', 'B'], operator '^' = AND, output 'C', and 3 rows — NOT 4 rows).\n"
         "Return ONLY raw valid JSON (no markdown fences):\n"
         "{\n"
-        '  "transcribed_content": "Exact text, truth table rows, equations, or symbols seen on the board",\n'
+        '  "transcribed_content": "Exact text, integral/sum bounds (e.g. ∫_0^1 x dx), truth table rows, equations, or symbols seen on the board",\n'
         '  "content_summary": "1 concise sentence summarizing what is drawn/written",\n'
         '  "detected_inputs": ["List of input labels if truth table or logic diagram, else empty []"],\n'
         '  "detected_output": "Output variable name if applicable, else null",\n'
