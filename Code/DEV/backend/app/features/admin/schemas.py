@@ -197,6 +197,14 @@ class UpdateApiConfigRequest(BaseModel):
     CLOUDINARY_API_SECRET: Optional[str] = None
     REDIS_URL: Optional[str] = None
     RATE_LIMIT_REQUESTS_PER_MINUTE: Optional[int] = None
+    JWT_SECRET_KEY: Optional[str] = None
+    JWT_ALGORITHM: Optional[str] = None
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: Optional[int] = None
+    JWT_REFRESH_TOKEN_EXPIRE_DAYS: Optional[int] = None
+    APP_ENV: Optional[str] = None
+    APP_HOST: Optional[str] = None
+    APP_PORT: Optional[int] = None
+    custom_keys: Optional[Dict[str, str]] = None
     clear_keys: List[str] = []
 
 
@@ -204,4 +212,21 @@ class TestApiProviderRequest(BaseModel):
     provider_id: str
     override_key: Optional[str] = None
     override_base_url: Optional[str] = None
+
+
+class RevealApiKeyRequest(BaseModel):
+    key_name: str
+
+
+class UpdateEncryptionPolicyRequest(BaseModel):
+    algorithm: Optional[str] = None
+    strength: Optional[str] = None
+    kdf_iterations: Optional[int] = None
+    auto_rotate_interval_hours: Optional[int] = None
+    custom_seed: Optional[str] = None
+    reencrypt_now: bool = True
+
+
+class RotateApiKeysRequest(BaseModel):
+    custom_seed: Optional[str] = None
 

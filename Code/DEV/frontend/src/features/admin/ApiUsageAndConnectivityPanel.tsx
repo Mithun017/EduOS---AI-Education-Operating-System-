@@ -83,6 +83,7 @@ export const ApiUsageAndConnectivityPanel: React.FC<ApiUsageAndConnectivityPanel
         configured: !!(apiConfig?.cloudinary.cloud_name && apiConfig?.cloudinary.api_key_set),
       },
       { id: 'redis', label: 'Redis', configured: !!apiConfig?.redis?.is_set },
+      { id: 'database', label: 'Supabase DB', configured: true },
     ],
     [apiConfig]
   );
@@ -146,6 +147,17 @@ export const ApiUsageAndConnectivityPanel: React.FC<ApiUsageAndConnectivityPanel
   const cloudCreditsPct = cloudCreditsLimit > 0 ? Math.min(100, (cloudCreditsUsed / cloudCreditsLimit) * 100) : 0;
   const cloudStorageBytes = cloudMetrics.storage_used_bytes;
 
+  const dbStatus = liveStatuses.database;
+  const dbMetrics = dbStatus?.metrics || {};
+  const dbStorage = dbMetrics.storage || {};
+  const dbUsedPct = Number(dbStorage.used_percent ?? 0);
+  const dbTables: Array<{ schema: string; table: string; rows: number; total_bytes: number; total_human: string }> =
+    dbMetrics.tables || [];
+  const dbVec = dbMetrics.vectors || {};
+  const dbVecCols: Array<{ table: string; column: string; type: string; populated_vectors: number; total_rows: number }> =
+    dbVec.columns || [];
+  const maxTableBytes = Math.max(1, ...dbTables.map((t) => t.total_bytes || 0));
+
   return (
     <div className="glass-panel p-5 space-y-5">
       {/* Header & Live Connectivity Strip */}
@@ -176,7 +188,7 @@ export const ApiUsageAndConnectivityPanel: React.FC<ApiUsageAndConnectivityPanel
       </div>
 
       {/* Live Key Connectivity Matrix */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
         {statusChips.map((chip) => {
           const live = liveStatuses[chip.id];
           const isOnline = live?.status === 'ok';
@@ -404,8 +416,109 @@ export const ApiUsageAndConnectivityPanel: React.FC<ApiUsageAndConnectivityPanel
               </div>
             </div>
           </div>
+
+          {/* Supabase Cloud Database Storage Meter */}
+          <div className="p-3 rounded-xl bg-[var(--input-bg)] border border-[var(--border-subtle)] flex items-center gap-3">
+            <RingGauge
+              percent={dbUsedPct}
+              colorClass={dbStatus?.status === 'ok' ? 'text-violet-400' : 'text-rose-400'}
+              label={`${dbUsedPct < 1 && dbUsedPct > 0 ? '<1' : Math.round(dbUsedPct)}%`}
+            />
+            <div className="flex-1 min-w-0 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[var(--text-primary)] truncate">
+                  {dbMetrics.provider || 'Supabase Cloud PostgreSQL'}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-mono font-bold ${
+                    dbStatus?.status === 'ok'
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-rose-500/15 text-rose-400'
+                  }`}
+                >
+                  {dbStatus?.status === 'ok' ? `Online (${dbStatus.latency_ms}ms)` : 'Unchecked'}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--card-bg)] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-violet-400 transition-all duration-500"
+                  style={{ width: `${dbUsedPct > 0 ? Math.max(4, dbUsedPct) : 0}%` }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between text-[10px] font-mono text-[var(--text-secondary)]">
+                <span>
+                  Used: {dbStorage.used_human || '—'} / {dbStorage.quota_mb ? `${dbStorage.quota_mb} MB` : '—'}
+                </span>
+                <span>
+                  Left: {dbStorage.remaining_human || '—'} • Tables: {dbMetrics.tables_count ?? dbTables.length}
+                </span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
+
+      {/* Supabase Database Storage, Tables & pgvector Explorer */}
+      {dbStatus?.status === 'ok' && (
+        <div className="p-4 rounded-2xl bg-[var(--card-bg)] border border-[var(--border-subtle)] space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+            <div>
+              <h3 className="text-xs font-extrabold text-[var(--text-primary)]">
+                Supabase Database Storage, Tables &amp; Vector Telemetry
+              </h3>
+              <p className="text-[10px] text-[var(--text-secondary)] font-mono">
+                {dbMetrics.version || 'PostgreSQL'} • Active Conns: {dbMetrics.active_connections ?? '—'} •{' '}
+                {dbVec.extension_installed ? `pgvector v${dbVec.extension_version}` : 'pgvector inactive'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+              <span className="px-2 py-0.5 rounded-lg bg-[var(--input-bg)] border border-[var(--border-subtle)]">
+                Used: <strong>{dbStorage.used_human || '—'}</strong>
+              </span>
+              <span className="px-2 py-0.5 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                Left: <strong>{dbStorage.remaining_human || '—'}</strong>
+              </span>
+              {dbVecCols.map((vc) => (
+                <span
+                  key={`${vc.table}.${vc.column}`}
+                  className="px-2 py-0.5 rounded-lg bg-violet-500/10 text-violet-300 border border-violet-500/30"
+                >
+                  {vc.table}.{vc.column} ({vc.type}): {vc.populated_vectors}/{vc.total_rows} vectors
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {dbTables.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-64 overflow-y-auto pr-1 scrollbar-thin">
+              {dbTables.map((t) => {
+                const barPct = t.total_bytes > 0 ? Math.max(6, Math.round((t.total_bytes / maxTableBytes) * 100)) : 4;
+                return (
+                  <div
+                    key={`${t.schema}.${t.table}`}
+                    className="p-2.5 rounded-xl bg-[var(--input-bg)] border border-[var(--border-subtle)] space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="font-bold text-[var(--text-primary)] truncate">{t.table}</span>
+                      <span className="text-[var(--text-secondary)] shrink-0">{t.total_human}</span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-[var(--card-bg)] overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-violet-400 to-cyan-400 transition-all duration-500"
+                        style={{ width: `${barPct}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] font-mono text-[var(--text-secondary)]">
+                      <span>Rows: {t.rows.toLocaleString()}</span>
+                      <span>{t.schema}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

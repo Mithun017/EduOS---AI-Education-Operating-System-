@@ -6,15 +6,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
 from app.core.security import require_admin
 from app.core.redis_client import init_redis
+from app.core.key_vault import (
+    get_or_create_policy,
+    list_vault_records_masked,
+    reveal_single_key,
+    rotate_all_keys,
+    serialize_policy,
+)
 from app.ws.stream import classroom_manager
 from app.features.admin.service import AdminService
 from app.features.admin.bulk_import import parse_uploaded_students_file, generate_student_template_xlsx
 from app.features.admin.config_manager import (
-    get_masked_api_config,
-    apply_api_config_updates,
+    get_db_api_config,
+    apply_db_api_config_updates,
     test_provider_connection,
     get_all_providers_live_status,
 )
+from app.features.admin.telemetry import record_telemetry_event
 from app.features.admin.schemas import (
     AdminUserSummary,
     CreateUserRequest,
@@ -28,6 +36,9 @@ from app.features.admin.schemas import (
     AdminMonitoringResponse,
     UpdateApiConfigRequest,
     TestApiProviderRequest,
+    RevealApiKeyRequest,
+    UpdateEncryptionPolicyRequest,
+    RotateApiKeysRequest,
 )
 
 router = APIRouter(prefix="/api/v1/admin", tags=["Admin Console & Monitoring"])
@@ -187,32 +198,172 @@ async def close_classroom_room(
 
 
 @router.get("/api-config")
-async def get_api_config(admin_payload: dict = Depends(require_admin)):
-    return get_masked_api_config()
+async def get_api_config(
+    db: AsyncSession = Depends(get_db),
+    admin_payload: dict = Depends(require_admin),
+):
+    return await get_db_api_config(db, user_role=admin_payload.get("role", "college_admin"))
 
 
 @router.put("/api-config")
 async def update_api_config(
     req: UpdateApiConfigRequest,
+    db: AsyncSession = Depends(get_db),
     admin_payload: dict = Depends(require_admin),
 ):
-    updates = req.model_dump(exclude={"clear_keys"}, exclude_none=True)
-    result = apply_api_config_updates(updates=updates, clear_keys=req.clear_keys)
+    updates = req.model_dump(exclude={"clear_keys", "custom_keys"}, exclude_none=True)
+    try:
+        result = await apply_db_api_config_updates(
+            db=db,
+            updates=updates,
+            clear_keys=req.clear_keys,
+            custom_keys=req.custom_keys,
+            updated_by_email=admin_payload.get("email"),
+            user_role=admin_payload.get("role", "college_admin"),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     if "REDIS_URL" in updates or "REDIS_URL" in (req.clear_keys or []):
         await init_redis(force_reload=True)
+    await record_telemetry_event(
+        institution_id=admin_payload["institution_id"],
+        category="admin",
+        action="api_keys_updated",
+        session=db,
+        user_id=admin_payload.get("sub"),
+        user_name=admin_payload.get("full_name"),
+        user_role=admin_payload.get("role"),
+        metadata={"updated_keys": sorted(list(updates.keys())), "cleared_keys": req.clear_keys or []},
+    )
     return result
 
 
+@router.post("/api-config/reveal")
+async def reveal_api_key(
+    req: RevealApiKeyRequest,
+    db: AsyncSession = Depends(get_db),
+    admin_payload: dict = Depends(require_admin),
+):
+    if admin_payload.get("role") != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Super Admin has permission to view decrypted API keys.",
+        )
+    try:
+        revealed = await reveal_single_key(db, req.key_name.strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    await record_telemetry_event(
+        institution_id=admin_payload["institution_id"],
+        category="admin",
+        action="api_key_revealed",
+        session=db,
+        user_id=admin_payload.get("sub"),
+        user_name=admin_payload.get("full_name"),
+        user_role=admin_payload.get("role"),
+        metadata={"key_name": revealed["key_name"]},
+    )
+    return revealed
+
+
+@router.get("/api-config/encryption")
+async def get_api_encryption_policy(
+    db: AsyncSession = Depends(get_db),
+    admin_payload: dict = Depends(require_admin),
+):
+    vault_keys, policy = await list_vault_records_masked(db)
+    return {
+        "policy": policy,
+        "vault_keys": vault_keys,
+        "can_reveal_secrets": admin_payload.get("role") == "super_admin",
+    }
+
+
+@router.put("/api-config/encryption")
+async def update_api_encryption_policy(
+    req: UpdateEncryptionPolicyRequest,
+    db: AsyncSession = Depends(get_db),
+    admin_payload: dict = Depends(require_admin),
+):
+    outcome = await rotate_all_keys(
+        db=db,
+        algorithm=req.algorithm,
+        strength=req.strength,
+        kdf_iterations=req.kdf_iterations,
+        auto_rotate_interval_hours=req.auto_rotate_interval_hours,
+        custom_seed=req.custom_seed,
+        updated_by_email=admin_payload.get("email"),
+        rotate_material=req.reencrypt_now,
+    )
+    await record_telemetry_event(
+        institution_id=admin_payload["institution_id"],
+        category="admin",
+        action="api_encryption_policy_updated",
+        session=db,
+        user_id=admin_payload.get("sub"),
+        user_name=admin_payload.get("full_name"),
+        user_role=admin_payload.get("role"),
+        metadata={
+            "algorithm": outcome["policy"]["algorithm"],
+            "strength": outcome["policy"]["strength"],
+            "kdf_iterations": outcome["policy"]["kdf_iterations"],
+            "auto_rotate_interval_hours": outcome["policy"]["auto_rotate_interval_hours"],
+            "key_version": outcome["policy"]["current_key_version"],
+            "rotated_keys_count": outcome["rotated_keys_count"],
+        },
+    )
+    vault_keys, _ = await list_vault_records_masked(db)
+    return {**outcome, "vault_keys": vault_keys}
+
+
+@router.post("/api-config/rotate")
+async def rotate_api_keys_now(
+    req: Optional[RotateApiKeysRequest] = None,
+    db: AsyncSession = Depends(get_db),
+    admin_payload: dict = Depends(require_admin),
+):
+    outcome = await rotate_all_keys(
+        db=db,
+        custom_seed=req.custom_seed if req else None,
+        updated_by_email=admin_payload.get("email"),
+        rotate_material=True,
+    )
+    await record_telemetry_event(
+        institution_id=admin_payload["institution_id"],
+        category="admin",
+        action="api_keys_rotated",
+        session=db,
+        user_id=admin_payload.get("sub"),
+        user_name=admin_payload.get("full_name"),
+        user_role=admin_payload.get("role"),
+        metadata={
+            "key_version": outcome["policy"]["current_key_version"],
+            "rotated_keys_count": outcome["rotated_keys_count"],
+        },
+    )
+    vault_keys, _ = await list_vault_records_masked(db)
+    return {**outcome, "vault_keys": vault_keys}
+
+
 @router.get("/api-config/status")
-async def get_api_config_live_status(admin_payload: dict = Depends(require_admin)):
-    return await get_all_providers_live_status()
+async def get_api_config_live_status(
+    db: AsyncSession = Depends(get_db),
+    admin_payload: dict = Depends(require_admin),
+):
+    from app.core.key_vault import sync_keys_from_db
+    await sync_keys_from_db(db)
+    return await get_all_providers_live_status(db=db)
 
 
 @router.post("/api-config/test")
 async def test_api_config(
     req: TestApiProviderRequest,
+    db: AsyncSession = Depends(get_db),
     admin_payload: dict = Depends(require_admin),
 ):
+    from app.core.key_vault import sync_keys_from_db
+    await sync_keys_from_db(db)
     return await test_provider_connection(
         provider_id=req.provider_id,
         override_key=req.override_key,

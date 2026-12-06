@@ -4,9 +4,10 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
+from app.core.key_vault import sync_keys_from_db
 from app.core.redis_client import init_redis, close_redis, ping_redis
 from app.core.tenant import tenant_middleware
-from app.db.session import init_db
+from app.db.session import init_db, AsyncSessionLocal
 from app.features.teacher_assistant.router import router as teacher_router
 from app.features.student_assistant.router import router as student_router
 from app.features.auth.router import router as auth_router
@@ -16,8 +17,13 @@ from app.features.admin.router import router as admin_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Automatically initialize DB tables & seed initial data on server launch
+    # Automatically initialize DB tables, sync encrypted DB API keys, and connect Redis
     await init_db()
+    try:
+        async with AsyncSessionLocal() as db:
+            await sync_keys_from_db(db)
+    except Exception as exc:
+        logger.warning(f"API key DB vault startup sync notice: {exc}")
     await init_redis()
     try:
         yield

@@ -20,13 +20,91 @@ import requests
 DEFAULT_SUPABASE_FREE_QUOTA_MB = 500.0
 
 
+def _decrypt_vault_value(
+    key_name: str,
+    enc_val: str,
+    algo: str,
+    iters: int,
+    kver: int,
+    rot_salt_b64: str,
+    row_salt_b64: str,
+    nonce_b64: str,
+) -> str:
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+    key_len_map = {
+        "AES-128-GCM": 16,
+        "AES-256-GCM": 32,
+        "ChaCha20-Poly1305": 32,
+        "Fernet-AES128": 32,
+    }
+    key_bytes = key_len_map.get(algo, 32)
+    master = (os.getenv("API_ENCRYPTION_MASTER_KEY") or "eduos-db-vault-master-kek-v2").strip().encode("utf-8")
+    combined_salt = base64.b64decode(rot_salt_b64) + base64.b64decode(row_salt_b64) + f":v{kver}".encode("utf-8")
+    derived_key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=key_bytes, salt=combined_salt, iterations=max(50000, int(iters))).derive(master)
+    aad = f"{key_name}:v{kver}".encode("utf-8")
+
+    if algo in ("AES-128-GCM", "AES-256-GCM"):
+        return AESGCM(derived_key).decrypt(base64.b64decode(nonce_b64), base64.b64decode(enc_val), aad).decode("utf-8")
+    if algo == "ChaCha20-Poly1305":
+        return ChaCha20Poly1305(derived_key).decrypt(base64.b64decode(nonce_b64), base64.b64decode(enc_val), aad).decode("utf-8")
+    return Fernet(base64.urlsafe_b64encode(derived_key)).decrypt(enc_val.encode("ascii")).decode("utf-8")
+
+
+def _load_db_vault_keys_into_env() -> None:
+    """Populate runtime API keys synchronously from Supabase `"api-keys"` vault."""
+    raw_db_url = os.getenv("DATABASE_URL", "").strip()
+    if not raw_db_url or raw_db_url.startswith("sqlite"):
+        return
+    conn = None
+    try:
+        import psycopg2
+
+        dsn = normalize_pg_dsn(raw_db_url)
+        conn_kwargs: Dict[str, Any] = {"connect_timeout": 8}
+        if "sslmode=" not in dsn and "localhost" not in dsn and "127.0.0.1" not in dsn:
+            conn_kwargs["sslmode"] = "require"
+        conn = psycopg2.connect(dsn, **conn_kwargs)
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT rotation_salt_b64 FROM api_encryption_policy WHERE id = 'default' LIMIT 1"
+        )
+        prow = cur.fetchone()
+        if not prow:
+            return
+        rot_salt_b64 = prow[0]
+        cur.execute(
+            'SELECT key_name, encrypted_value, encryption_algorithm, kdf_iterations, key_version, salt_b64, nonce_b64 '
+            'FROM "api-env"'
+        )
+        for kname, enc_val, alg, iters, kver, salt_b64, nonce_b64 in cur.fetchall():
+            try:
+                pt = _decrypt_vault_value(kname, enc_val, alg, iters, kver, rot_salt_b64, salt_b64, nonce_b64)
+                if pt and not os.getenv(kname):
+                    os.environ[kname] = pt
+            except Exception:
+                continue
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def load_env_vars() -> Optional[str]:
-    """Locate and load `.env` from API_testing, backend, or parent directory."""
+    """Locate `.env` for DB/JWT config and hydrate API keys from DB `"api-keys"` vault."""
     possible_paths = [
         Path(__file__).parent / ".env",
         Path(__file__).parent.parent / "backend" / ".env",
         Path(__file__).parent.parent.parent / ".env",
     ]
+    loaded_path: Optional[str] = None
     for path in possible_paths:
         if path.exists():
             with open(path, "r", encoding="utf-8") as f:
@@ -35,8 +113,10 @@ def load_env_vars() -> Optional[str]:
                     if raw and not raw.startswith("#") and "=" in raw:
                         k, v = raw.split("=", 1)
                         os.environ[k.strip()] = v.strip().strip("'\"")
-            return str(path)
-    return None
+            loaded_path = str(path)
+            break
+    _load_db_vault_keys_into_env()
+    return loaded_path
 
 
 def mask_dsn(dsn: str) -> str:

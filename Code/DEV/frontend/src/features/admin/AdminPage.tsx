@@ -53,7 +53,10 @@ import {
   closeAdminClassroom,
   fetchAdminApiConfig,
   fetchAdminApiStatus,
+  revealAdminApiKey,
   updateAdminApiConfig,
+  updateAdminEncryptionPolicy,
+  rotateAdminApiKeys,
   testAdminApiProvider,
   type AdminUserSummary,
   type AdminMonitoringSnapshot,
@@ -64,6 +67,7 @@ import {
   type TestApiProviderResult,
 } from '../../lib/api';
 import { ApiUsageAndConnectivityPanel } from './ApiUsageAndConnectivityPanel';
+import { DbVaultEncryptionPanel } from './DbVaultEncryptionPanel';
 import { useEduOSStore } from '../../store/store';
 
 interface AdminSession {
@@ -75,7 +79,26 @@ interface AdminSession {
 }
 
 const ADMIN_STORAGE_KEY = 'eduos-admin-session';
+const ADMIN_TAB_STORAGE_KEY = 'eduos-admin-active-tab';
 const ADMIN_CACHE_PREFIX = 'eduos-admin-cache:';
+type AdminTabId = 'monitoring' | 'users' | 'bulk' | 'apis';
+
+const readInitialAdminTab = (): AdminTabId => {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const urlTab = params.get('tab');
+    if (urlTab === 'monitoring' || urlTab === 'users' || urlTab === 'bulk' || urlTab === 'apis') {
+      return urlTab;
+    }
+    const saved = sessionStorage.getItem(ADMIN_TAB_STORAGE_KEY);
+    if (saved === 'monitoring' || saved === 'users' || saved === 'bulk' || saved === 'apis') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage/URL errors
+  }
+  return 'monitoring';
+};
 
 interface AdminCacheSnapshot {
   allUsers: AdminUserSummary[];
@@ -172,7 +195,20 @@ export const AdminPage: React.FC = () => {
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
   // Console State (instant hydration from last synced snapshot for 0ms reload flash)
-  const [activeTab, setActiveTab] = useState<'monitoring' | 'users' | 'bulk' | 'apis'>('monitoring');
+  const [activeTab, setActiveTabState] = useState<AdminTabId>(() => readInitialAdminTab());
+  const setActiveTab = useCallback((nextTab: AdminTabId) => {
+    setActiveTabState(nextTab);
+    try {
+      sessionStorage.setItem(ADMIN_TAB_STORAGE_KEY, nextTab);
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', nextTab);
+      window.history.replaceState(null, '', url.toString());
+    } catch {
+      // Ignore history/storage errors
+    }
+  }, []);
+  const activeTabRef = useRef<AdminTabId>(activeTab);
+  activeTabRef.current = activeTab;
   const [users, setUsers] = useState<AdminUserSummary[]>(() => initialBoot.cached?.allUsers ?? []);
   const [allUsers, setAllUsers] = useState<AdminUserSummary[]>(() => initialBoot.cached?.allUsers ?? []);
   const [monitoring, setMonitoring] = useState<AdminMonitoringSnapshot | null>(() => initialBoot.cached?.monitoring ?? null);
@@ -182,6 +218,12 @@ export const AdminPage: React.FC = () => {
   const [apiDraft, setApiDraft] = useState<Record<string, string>>({});
   const [rateLimitDraft, setRateLimitDraft] = useState<number>(() => initialBoot.cached?.apiConfig?.rate_limit_requests_per_minute ?? 100);
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
+  const [revealedDbKeys, setRevealedDbKeys] = useState<Record<string, string>>({});
+  const [revealingDbKey, setRevealingDbKey] = useState<string | null>(null);
+  const [isUpdatingEncryption, setIsUpdatingEncryption] = useState(false);
+  const [isRotatingKeys, setIsRotatingKeys] = useState(false);
+  const [customKeyName, setCustomKeyName] = useState('');
+  const [customKeyValue, setCustomKeyValue] = useState('');
   const [apiTestResults, setApiTestResults] = useState<Record<string, TestApiProviderResult>>({});
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
   const [isCheckingApiStatus, setIsCheckingApiStatus] = useState(false);
@@ -291,18 +333,22 @@ export const AdminPage: React.FC = () => {
     };
   }, [adminSession?.email]);
 
-  const loadConsoleData = useCallback(async () => {
+  const loadConsoleData = useCallback(async (opts?: { silent?: boolean; skipApiConfig?: boolean }) => {
     const token = adminTokenRef.current;
     if (!token) return;
+    const silent = Boolean(opts?.silent);
+    const skipApiConfig = Boolean(opts?.skipApiConfig);
     const reqId = ++requestSeqRef.current;
     isLoadingRef.current = true;
-    setIsLoadingData(true);
+    if (!silent) {
+      setIsLoadingData(true);
+    }
     try {
       const isFiltered = roleFilter !== 'all' || tagFilter !== 'all' || searchQuery.trim() !== '';
       const [usersRes, monitorRes, apiCfgRes, unfilteredUsersRes] = await Promise.allSettled([
         fetchAdminUsers(token, roleFilter, searchQuery, tagFilter),
         fetchAdminMonitoring(token),
-        fetchAdminApiConfig(token),
+        skipApiConfig ? Promise.resolve(null) : fetchAdminApiConfig(token),
         isFiltered ? fetchAdminUsers(token, 'all', '', 'all') : Promise.resolve(null),
       ]);
 
@@ -338,13 +384,13 @@ export const AdminPage: React.FC = () => {
         failures.push({ label: 'Monitoring', err: monitorRes.reason });
       }
 
-      if (apiCfgRes.status === 'fulfilled') {
+      if (apiCfgRes.status === 'fulfilled' && apiCfgRes.value !== null) {
         setApiConfig(apiCfgRes.value);
         nextApiConfig = apiCfgRes.value;
         if (!isRateLimitDirtyRef.current) {
           setRateLimitDraft(apiCfgRes.value.rate_limit_requests_per_minute);
         }
-      } else {
+      } else if (apiCfgRes.status === 'rejected') {
         failures.push({ label: 'API configuration', err: apiCfgRes.reason });
       }
 
@@ -412,24 +458,33 @@ export const AdminPage: React.FC = () => {
     }
   }, []);
 
+  const isAuthenticated = Boolean(adminSession?.token);
+  const lastStatusTabCheckRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (adminSession?.token && activeTab === 'apis') {
-      refreshLiveApiStatus();
+    if (isAuthenticated && activeTab === 'apis') {
+      if (lastStatusTabCheckRef.current !== 'apis') {
+        lastStatusTabCheckRef.current = 'apis';
+        refreshLiveApiStatus();
+      }
+    } else {
+      lastStatusTabCheckRef.current = activeTab;
+      setRevealedDbKeys({});
     }
-  }, [adminSession?.token, activeTab, refreshLiveApiStatus]);
+  }, [isAuthenticated, activeTab, refreshLiveApiStatus]);
 
   useEffect(() => {
     if (!adminSession?.email || !autoRefresh) return;
     const timer = setInterval(() => {
       if (!isLoadingRef.current && document.visibilityState !== 'hidden') {
-        loadConsoleData();
+        loadConsoleData({ silent: true, skipApiConfig: activeTabRef.current === 'apis' });
       }
     }, 5000);
 
     const handleResumeSync = () => {
       if (document.visibilityState === 'hidden' || isLoadingRef.current) return;
       if (Date.now() - lastSyncAtRef.current >= 2500) {
-        loadConsoleData();
+        loadConsoleData({ silent: true, skipApiConfig: activeTabRef.current === 'apis' });
       }
     };
 
@@ -1032,12 +1087,18 @@ export const AdminPage: React.FC = () => {
           payload[k] = v.trim();
         }
       }
+      if (customKeyName.trim() && customKeyValue.trim()) {
+        payload.custom_keys = { [customKeyName.trim().toUpperCase().replace(/\s+/g, '_')]: customKeyValue.trim() };
+      }
       const updated = await updateAdminApiConfig(adminSession.token, payload);
       setApiConfig(updated);
       setApiDraft({});
+      setCustomKeyName('');
+      setCustomKeyValue('');
+      setRevealedDbKeys({});
       isRateLimitDirtyRef.current = false;
       setRateLimitDraft(updated.rate_limit_requests_per_minute);
-      setApiSavedBanner('API configuration updated live for the main application and persisted to .env.');
+      setApiSavedBanner('Encrypted API, JWT & App settings updated in Supabase `api-env` table and applied live.');
       await Promise.all([loadConsoleData(), refreshLiveApiStatus()]);
     } catch (err: any) {
       setDataError(err?.message || 'Failed to save API configuration');
@@ -1064,6 +1125,80 @@ export const AdminPage: React.FC = () => {
       setDataError(err?.message || 'Failed to clear API key');
     } finally {
       setIsSavingApis(false);
+    }
+  };
+
+  const handleRevealDbKeyToggle = async (keyName: string) => {
+    if (!adminSession) return;
+    if (revealedDbKeys[keyName] !== undefined) {
+      setRevealedDbKeys((prev) => {
+        const next = { ...prev };
+        delete next[keyName];
+        return next;
+      });
+      return;
+    }
+    setRevealingDbKey(keyName);
+    setDataError(null);
+    try {
+      const res = await revealAdminApiKey(adminSession.token, keyName);
+      setRevealedDbKeys((prev) => ({ ...prev, [keyName]: res.plaintext_value }));
+    } catch (err: any) {
+      setDataError(err?.message || `Failed to view ${keyName}`);
+    } finally {
+      setRevealingDbKey(null);
+    }
+  };
+
+  const handleApplyEncryptionPolicy = async (payload: {
+    algorithm: string;
+    kdf_iterations: number;
+    auto_rotate_interval_hours: number;
+    custom_seed?: string;
+    reencrypt_now: boolean;
+  }) => {
+    if (!adminSession) return;
+    setIsUpdatingEncryption(true);
+    setDataError(null);
+    try {
+      const res = await updateAdminEncryptionPolicy(adminSession.token, payload);
+      setApiConfig((prev) =>
+        prev
+          ? { ...prev, encryption_policy: res.policy, vault_keys: res.vault_keys }
+          : prev
+      );
+      setRevealedDbKeys({});
+      setApiSavedBanner(
+        `Encryption updated to ${res.policy.algorithm} (${res.policy.kdf_iterations.toLocaleString()} KDF rounds, v${res.policy.current_key_version}) and re-encrypted ${res.rotated_keys_count} keys.`
+      );
+      await loadConsoleData();
+    } catch (err: any) {
+      setDataError(err?.message || 'Failed to update encryption policy');
+    } finally {
+      setIsUpdatingEncryption(false);
+    }
+  };
+
+  const handleRotateKeysNow = async (customSeed?: string) => {
+    if (!adminSession) return;
+    setIsRotatingKeys(true);
+    setDataError(null);
+    try {
+      const res = await rotateAdminApiKeys(adminSession.token, customSeed);
+      setApiConfig((prev) =>
+        prev
+          ? { ...prev, encryption_policy: res.policy, vault_keys: res.vault_keys }
+          : prev
+      );
+      setRevealedDbKeys({});
+      setApiSavedBanner(
+        `Rotated encryption to v${res.policy.current_key_version} and re-encrypted ${res.rotated_keys_count} keys in api-env.`
+      );
+      await loadConsoleData();
+    } catch (err: any) {
+      setDataError(err?.message || 'Failed to rotate API keys');
+    } finally {
+      setIsRotatingKeys(false);
     }
   };
 
@@ -1275,7 +1410,12 @@ export const AdminPage: React.FC = () => {
           </button>
 
           <button
-            onClick={loadConsoleData}
+            onClick={() => {
+              loadConsoleData();
+              if (activeTab === 'apis') {
+                refreshLiveApiStatus();
+              }
+            }}
             disabled={isLoadingData}
             className="p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
             title="Refresh now"
@@ -2968,7 +3108,7 @@ export const AdminPage: React.FC = () => {
                     <div>
                       <h2 className="text-sm font-extrabold">AI & Search Provider APIs</h2>
                       <p className="text-[10px] text-[var(--text-secondary)]">
-                        Updates apply immediately to the main app and persist to backend .env
+                        Updates apply immediately to the main app and store encrypted in Supabase `api-env`
                       </p>
                     </div>
                   </div>
@@ -3015,6 +3155,18 @@ export const AdminPage: React.FC = () => {
                               <Zap size={11} />
                               <span>{testingProvider === prov.id ? 'Testing...' : 'Test Live'}</span>
                             </button>
+                            {prov.is_set && (apiConfig?.can_reveal_secrets || adminSession?.role === 'super_admin') && (
+                              <button
+                                type="button"
+                                onClick={() => handleRevealDbKeyToggle(prov.env_key)}
+                                disabled={revealingDbKey === prov.env_key}
+                                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--input-bg)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                title="Super Admin: View decrypted key from DB"
+                              >
+                                {revealedDbKeys[prov.env_key] !== undefined ? <EyeOff size={11} /> : <Eye size={11} />}
+                                <span>{revealedDbKeys[prov.env_key] !== undefined ? 'Hide' : 'View'}</span>
+                              </button>
+                            )}
                             {prov.is_set && (
                               <button
                                 type="button"
@@ -3026,6 +3178,12 @@ export const AdminPage: React.FC = () => {
                             )}
                           </div>
                         </div>
+
+                        {revealedDbKeys[prov.env_key] !== undefined && (
+                          <div className="text-[11px] font-mono px-2.5 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 break-all select-all">
+                            DB Plaintext: {revealedDbKeys[prov.env_key]}
+                          </div>
+                        )}
 
                         <div className="relative flex items-center">
                           <input
@@ -3209,6 +3367,18 @@ export const AdminPage: React.FC = () => {
                         <Zap size={11} />
                         <span>{testingProvider === 'redis' ? 'Testing...' : 'Test Live'}</span>
                       </button>
+                      {apiConfig?.redis?.is_set && (apiConfig?.can_reveal_secrets || adminSession?.role === 'super_admin') && (
+                        <button
+                          type="button"
+                          onClick={() => handleRevealDbKeyToggle('REDIS_URL')}
+                          disabled={revealingDbKey === 'REDIS_URL'}
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--input-bg)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                          title="Super Admin: View decrypted REDIS_URL from DB"
+                        >
+                          {revealedDbKeys.REDIS_URL !== undefined ? <EyeOff size={11} /> : <Eye size={11} />}
+                          <span>{revealedDbKeys.REDIS_URL !== undefined ? 'Hide' : 'View'}</span>
+                        </button>
+                      )}
                       {apiConfig?.redis?.is_set && (
                         <button
                           type="button"
@@ -3222,6 +3392,11 @@ export const AdminPage: React.FC = () => {
                   </div>
 
                   <div className="space-y-2.5">
+                    {revealedDbKeys.REDIS_URL !== undefined && (
+                      <div className="text-[11px] font-mono px-2.5 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 break-all select-all">
+                        DB Plaintext: {revealedDbKeys.REDIS_URL}
+                      </div>
+                    )}
                     <div className="relative flex items-center">
                       <input
                         type={revealedKeys.REDIS_URL ? 'text' : 'password'}
@@ -3281,17 +3456,193 @@ export const AdminPage: React.FC = () => {
                       className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)]"
                     />
                   </div>
+                  <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                    <label className="text-[10px] font-bold uppercase text-[var(--text-secondary)]">
+                      Add New / Custom API Key to DB Vault (Optional)
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={customKeyName}
+                        onChange={(e) => setCustomKeyName(e.target.value)}
+                        placeholder="KEY_NAME (e.g. OPENAI_API_KEY)"
+                        className="px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)]"
+                      />
+                      <input
+                        type="password"
+                        value={customKeyValue}
+                        onChange={(e) => setCustomKeyValue(e.target.value)}
+                        placeholder="Paste secret key value"
+                        className="px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)]"
+                      />
+                    </div>
+                  </div>
                   <button
                     type="submit"
                     disabled={isSavingApis}
                     className="w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-inverse)] font-bold text-xs shadow-lg hover:opacity-95 cursor-pointer disabled:opacity-50"
                   >
                     <Save size={15} />
-                    <span>{isSavingApis ? 'Applying & Saving...' : 'Save & Apply API Configuration Live'}</span>
+                    <span>{isSavingApis ? 'Encrypting & Saving to DB...' : 'Save & Apply DB Key Configuration Live'}</span>
                   </button>
                 </div>
               </div>
             </div>
+
+            <div className="glass-panel p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+                <div className="flex items-center gap-2">
+                  <KeyRound size={18} className="text-[var(--accent-primary)]" />
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-extrabold">JWT Security &amp; App Runtime Settings (`api-env`)</h2>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border ${
+                          apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin'
+                            ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                        }`}
+                      >
+                        {apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin'
+                          ? 'Super Admin Editable'
+                          : 'View Only (Super Admin required to change)'}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-[var(--text-secondary)]">
+                      Stored encrypted in Supabase `api-env` (removed from `.env`). Only Super Admin can modify or reveal secrets.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div className="md:col-span-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[10px] font-bold uppercase text-[var(--text-secondary)]">
+                      JWT_SECRET_KEY{' '}
+                      {apiConfig?.jwt?.secret_set ? `(${apiConfig.jwt.secret_masked})` : ''}
+                    </label>
+                    {apiConfig?.jwt?.secret_set && (apiConfig?.can_reveal_secrets || adminSession?.role === 'super_admin') && (
+                      <button
+                        type="button"
+                        onClick={() => handleRevealDbKeyToggle('JWT_SECRET_KEY')}
+                        disabled={revealingDbKey === 'JWT_SECRET_KEY'}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--input-bg)] border border-[var(--border-subtle)] text-[10px] font-bold cursor-pointer"
+                      >
+                        {revealedDbKeys.JWT_SECRET_KEY !== undefined ? <EyeOff size={10} /> : <Eye size={10} />}
+                        <span>{revealedDbKeys.JWT_SECRET_KEY !== undefined ? 'Hide' : 'View'}</span>
+                      </button>
+                    )}
+                  </div>
+                  {revealedDbKeys.JWT_SECRET_KEY !== undefined && (
+                    <div className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 break-all select-all">
+                      DB Plaintext: {revealedDbKeys.JWT_SECRET_KEY}
+                    </div>
+                  )}
+                  <input
+                    type={revealedKeys.JWT_SECRET_KEY ? 'text' : 'password'}
+                    disabled={!(apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin')}
+                    value={apiDraft.JWT_SECRET_KEY ?? ''}
+                    onChange={(e) => setApiDraft((prev) => ({ ...prev, JWT_SECRET_KEY: e.target.value }))}
+                    placeholder="Enter new JWT_SECRET_KEY (Super Admin)"
+                    className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase text-[var(--text-secondary)]">JWT_ALGORITHM</label>
+                  <select
+                    disabled={!(apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin')}
+                    value={apiDraft.JWT_ALGORITHM ?? apiConfig?.jwt?.algorithm ?? 'HS256'}
+                    onChange={(e) => setApiDraft((prev) => ({ ...prev, JWT_ALGORITHM: e.target.value }))}
+                    className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
+                  >
+                    <option value="HS256">HS256</option>
+                    <option value="HS384">HS384</option>
+                    <option value="HS512">HS512</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase text-[var(--text-secondary)]">
+                    JWT_ACCESS_TOKEN_EXPIRE_MINUTES
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    disabled={!(apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin')}
+                    value={apiDraft.JWT_ACCESS_TOKEN_EXPIRE_MINUTES ?? String(apiConfig?.jwt?.access_token_expire_minutes ?? 525600)}
+                    onChange={(e) => setApiDraft((prev) => ({ ...prev, JWT_ACCESS_TOKEN_EXPIRE_MINUTES: e.target.value }))}
+                    className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase text-[var(--text-secondary)]">
+                    JWT_REFRESH_TOKEN_EXPIRE_DAYS
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    disabled={!(apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin')}
+                    value={apiDraft.JWT_REFRESH_TOKEN_EXPIRE_DAYS ?? String(apiConfig?.jwt?.refresh_token_expire_days ?? 365)}
+                    onChange={(e) => setApiDraft((prev) => ({ ...prev, JWT_REFRESH_TOKEN_EXPIRE_DAYS: e.target.value }))}
+                    className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase text-[var(--text-secondary)]">APP_ENV</label>
+                  <select
+                    disabled={!(apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin')}
+                    value={apiDraft.APP_ENV ?? apiConfig?.app_settings?.app_env ?? 'development'}
+                    onChange={(e) => setApiDraft((prev) => ({ ...prev, APP_ENV: e.target.value }))}
+                    className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
+                  >
+                    <option value="development">development</option>
+                    <option value="staging">staging</option>
+                    <option value="production">production</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase text-[var(--text-secondary)]">APP_HOST</label>
+                  <input
+                    type="text"
+                    disabled={!(apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin')}
+                    value={apiDraft.APP_HOST ?? apiConfig?.app_settings?.app_host ?? '0.0.0.0'}
+                    onChange={(e) => setApiDraft((prev) => ({ ...prev, APP_HOST: e.target.value }))}
+                    className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase text-[var(--text-secondary)]">APP_PORT</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    disabled={!(apiConfig?.can_edit_core_settings || adminSession?.role === 'super_admin')}
+                    value={apiDraft.APP_PORT ?? String(apiConfig?.app_settings?.app_port ?? 8000)}
+                    onChange={(e) => setApiDraft((prev) => ({ ...prev, APP_PORT: e.target.value }))}
+                    className="w-full px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <DbVaultEncryptionPanel
+              policy={apiConfig?.encryption_policy}
+              vaultKeys={apiConfig?.vault_keys || []}
+              canRevealSecrets={!!(apiConfig?.can_reveal_secrets || adminSession?.role === 'super_admin')}
+              revealedValues={revealedDbKeys}
+              revealingKey={revealingDbKey}
+              onRevealToggle={handleRevealDbKeyToggle}
+              onApplyPolicy={handleApplyEncryptionPolicy}
+              onRotateNow={handleRotateKeysNow}
+              isUpdatingPolicy={isUpdatingEncryption}
+              isRotating={isRotatingKeys}
+            />
           </form>
         )}
       </main>

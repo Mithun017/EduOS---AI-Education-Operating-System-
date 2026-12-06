@@ -267,5 +267,43 @@ class LiveClassroom(Base):
     teacher_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone.utc), nullable=True)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ApiKeyRecord(Base):
+    __tablename__ = "api-env"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    key_name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    provider_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    label: Mapped[str] = mapped_column(String(160), nullable=False)
+    is_secret: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    encrypted_value: Mapped[str] = mapped_column(Text, nullable=False)
+    masked_preview: Mapped[str] = mapped_column(String(255), nullable=False)
+    encryption_algorithm: Mapped[str] = mapped_column(String(64), nullable=False, default="AES-256-GCM")
+    encryption_strength: Mapped[str] = mapped_column(String(32), nullable=False, default="high")
+    kdf_iterations: Mapped[int] = mapped_column(Integer, nullable=False, default=310000)
+    key_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    salt_b64: Mapped[str] = mapped_column(String(128), nullable=False)
+    nonce_b64: Mapped[str] = mapped_column(String(128), nullable=False)
+    last_rotated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_by_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class ApiEncryptionPolicy(Base):
+    __tablename__ = "api_encryption_policy"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default="default")
+    algorithm: Mapped[str] = mapped_column(String(64), nullable=False, default="AES-256-GCM")
+    strength: Mapped[str] = mapped_column(String(32), nullable=False, default="high")
+    kdf_iterations: Mapped[int] = mapped_column(Integer, nullable=False, default=310000)
+    current_key_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    rotation_salt_b64: Mapped[str] = mapped_column(String(128), nullable=False)
+    auto_rotate_interval_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_rotated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    next_rotation_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_by_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 

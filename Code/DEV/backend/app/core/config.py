@@ -15,10 +15,10 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/eduos"
 
-    # Redis
-    REDIS_URL: str = "redis://localhost:6379/0"
+    # Redis (populated at startup from encrypted DB `api-keys` table)
+    REDIS_URL: str = ""
 
-    # Storage (Cloudinary)
+    # Storage (Cloudinary, populated at startup from encrypted DB `api-keys` table)
     CLOUDINARY_CLOUD_NAME: str = ""
     CLOUDINARY_API_KEY: str = ""
     CLOUDINARY_API_SECRET: str = ""

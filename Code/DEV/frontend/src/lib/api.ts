@@ -629,6 +629,42 @@ export const closeAdminClassroom = async (token: string, roomId: string): Promis
   }
 };
 
+export interface EncryptionAlgorithmOption {
+  algorithm: string;
+  strength: string;
+  key_bits: number;
+  default_iterations: number;
+  description: string;
+}
+
+export interface ApiEncryptionPolicy {
+  algorithm: string;
+  strength: string;
+  kdf_iterations: number;
+  current_key_version: number;
+  auto_rotate_interval_hours: number;
+  last_rotated_at: string | null;
+  next_rotation_at: string | null;
+  updated_by_email?: string | null;
+  available_algorithms?: EncryptionAlgorithmOption[];
+}
+
+export interface VaultKeyRecord {
+  id: string;
+  key_name: string;
+  provider_id: string;
+  label: string;
+  is_secret: boolean;
+  masked_preview: string;
+  encryption_algorithm: string;
+  encryption_strength: string;
+  kdf_iterations: number;
+  key_version: number;
+  last_rotated_at: string | null;
+  updated_by_email?: string | null;
+  updated_at: string | null;
+}
+
 export interface AdminApiConfig {
   providers: Array<{
     id: string;
@@ -652,7 +688,25 @@ export interface AdminApiConfig {
     tls: boolean;
     is_hosted: boolean;
   };
+  jwt?: {
+    secret_set: boolean;
+    secret_masked: string;
+    algorithm: string;
+    access_token_expire_minutes: number;
+    refresh_token_expire_days: number;
+  };
+  app_settings?: {
+    app_env: string;
+    app_host: string;
+    app_port: number;
+  };
   rate_limit_requests_per_minute: number;
+  source?: string;
+  table_name?: string;
+  can_reveal_secrets?: boolean;
+  can_edit_core_settings?: boolean;
+  encryption_policy?: ApiEncryptionPolicy;
+  vault_keys?: VaultKeyRecord[];
 }
 
 export interface TestApiProviderResult {
@@ -717,6 +771,74 @@ export const fetchAdminApiStatus = async (token: string): Promise<AdminApiStatus
   const res = await adminGetFetch(`${API_BASE_URL}/api/v1/admin/api-config/status`, token);
   if (!res.ok) {
     await throwAdminApiError(res, "Failed to verify live API connectivity");
+  }
+  return res.json();
+};
+
+export const revealAdminApiKey = async (
+  token: string,
+  keyName: string
+): Promise<{
+  key_name: string;
+  provider_id: string;
+  label: string;
+  plaintext_value: string;
+  encryption_algorithm: string;
+  encryption_strength: string;
+  key_version: number;
+}> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/api-config/reveal`, {
+    method: "POST",
+    headers: adminHeaders(token),
+    body: JSON.stringify({ key_name: keyName })
+  });
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to decrypt API key");
+  }
+  return res.json();
+};
+
+export const updateAdminEncryptionPolicy = async (
+  token: string,
+  payload: {
+    algorithm?: string;
+    strength?: string;
+    kdf_iterations?: number;
+    auto_rotate_interval_hours?: number;
+    custom_seed?: string;
+    reencrypt_now?: boolean;
+  }
+): Promise<{
+  policy: ApiEncryptionPolicy;
+  rotated_keys_count: number;
+  vault_keys: VaultKeyRecord[];
+}> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/api-config/encryption`, {
+    method: "PUT",
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to update encryption policy");
+  }
+  return res.json();
+};
+
+export const rotateAdminApiKeys = async (
+  token: string,
+  customSeed?: string
+): Promise<{
+  policy: ApiEncryptionPolicy;
+  rotated_keys_count: number;
+  vault_keys: VaultKeyRecord[];
+}> => {
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/api-config/rotate`, {
+    method: "POST",
+    headers: adminHeaders(token),
+    body: JSON.stringify({ custom_seed: customSeed || undefined })
+  });
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to rotate encrypted API keys");
   }
   return res.json();
 };

@@ -262,6 +262,8 @@ def test_admin_api_config_masks_secrets_and_updates_safely(tmp_path, monkeypatch
     orig_groq = settings.GROQ_API_KEY
     orig_redis = settings.REDIS_URL
     orig_rl = settings.RATE_LIMIT_REQUESTS_PER_MINUTE
+    orig_app_env = settings.APP_ENV
+    orig_app_port = settings.APP_PORT
     try:
         client = TestClient(app)
         # Unauthenticated must fail
@@ -270,7 +272,7 @@ def test_admin_api_config_masks_secrets_and_updates_safely(tmp_path, monkeypatch
         admin_token = _token_for("admin_a", "inst_a", "super_admin", "admin@a.edu")
         headers = {"Authorization": f"Bearer {admin_token}"}
 
-        # Update Groq key, Redis URL, and rate limit
+        # Update Groq key, Redis URL, and rate limit (persisted encrypted to DB `api-keys`, NOT .env)
         put_res = client.put(
             "/api/v1/admin/api-config",
             headers=headers,
@@ -283,12 +285,16 @@ def test_admin_api_config_masks_secrets_and_updates_safely(tmp_path, monkeypatch
         assert put_res.status_code == 200
         assert "gsk_super_secret_key_9999" not in put_res.text
         assert "secret_redis_tok" not in put_res.text
+        assert put_res.json()["source"] == "database"
+        assert put_res.json()["table_name"] == "api-env"
+        assert put_res.json()["can_reveal_secrets"] is True
+        assert put_res.json()["can_edit_core_settings"] is True
         assert settings.GROQ_API_KEY == "gsk_super_secret_key_9999"
         assert settings.REDIS_URL == "rediss://default:secret_redis_tok@example.upstash.io:6379"
         assert settings.RATE_LIMIT_REQUESTS_PER_MINUTE == 250
         env_contents = temp_env.read_text(encoding="utf-8")
-        assert "GROQ_API_KEY=gsk_super_secret_key_9999" in env_contents
-        assert "REDIS_URL=rediss://default:secret_redis_tok@example.upstash.io:6379" in env_contents
+        assert "gsk_super_secret_key_9999" not in env_contents
+        assert "secret_redis_tok" not in env_contents
 
         get_res = client.get("/api/v1/admin/api-config", headers=headers)
         assert get_res.status_code == 200
@@ -304,6 +310,48 @@ def test_admin_api_config_masks_secrets_and_updates_safely(tmp_path, monkeypatch
         assert "example.upstash.io" in redis_entry["masked_url"]
         assert "secret_redis_tok" not in redis_entry["masked_url"]
 
+        # Super Admin can decrypt & view key; college_admin is forbidden (403)
+        college_token = _token_for("admin_c", "inst_a", "college_admin", "cadmin@a.edu")
+        c_headers = {"Authorization": f"Bearer {college_token}"}
+        assert client.post("/api/v1/admin/api-config/reveal", headers=c_headers, json={"key_name": "GROQ_API_KEY"}).status_code == 403
+        assert client.put("/api/v1/admin/api-config", headers=c_headers, json={"APP_PORT": 9000}).status_code == 403
+        core_put = client.put("/api/v1/admin/api-config", headers=headers, json={"APP_ENV": "production", "APP_PORT": 8080})
+        assert core_put.status_code == 200
+        assert settings.APP_ENV == "production"
+        assert settings.APP_PORT == 8080
+        rev_res = client.post("/api/v1/admin/api-config/reveal", headers=headers, json={"key_name": "GROQ_API_KEY"})
+        assert rev_res.status_code == 200
+        assert rev_res.json()["plaintext_value"] == "gsk_super_secret_key_9999"
+
+        # Change encryption algorithm/strength & time frame + rotate keys
+        enc_res = client.put(
+            "/api/v1/admin/api-config/encryption",
+            headers=headers,
+            json={
+                "algorithm": "ChaCha20-Poly1305",
+                "kdf_iterations": 100000,
+                "auto_rotate_interval_hours": 24,
+                "reencrypt_now": True,
+            },
+        )
+        assert enc_res.status_code == 200
+        assert enc_res.json()["policy"]["algorithm"] == "ChaCha20-Poly1305"
+        assert enc_res.json()["policy"]["strength"] == "ultra"
+        assert enc_res.json()["policy"]["auto_rotate_interval_hours"] == 24
+        assert enc_res.json()["policy"]["current_key_version"] == 2
+        assert enc_res.json()["rotated_keys_count"] >= 3
+
+        rot_res = client.post("/api/v1/admin/api-config/rotate", headers=headers, json={})
+        assert rot_res.status_code == 200
+        assert rot_res.json()["policy"]["current_key_version"] == 3
+
+        # Decryption still returns exact plaintext after algorithm upgrade & rotation
+        rev_after = client.post("/api/v1/admin/api-config/reveal", headers=headers, json={"key_name": "REDIS_URL"})
+        assert rev_after.status_code == 200
+        assert rev_after.json()["plaintext_value"] == "rediss://default:secret_redis_tok@example.upstash.io:6379"
+        assert rev_after.json()["encryption_algorithm"] == "ChaCha20-Poly1305"
+        assert rev_after.json()["key_version"] == 3
+
         # Unauthenticated status check must fail; authenticated returns statuses map
         assert client.get("/api/v1/admin/api-config/status").status_code == 401
         monkeypatch.setattr(
@@ -311,14 +359,17 @@ def test_admin_api_config_masks_secrets_and_updates_safely(tmp_path, monkeypatch
             "test_provider_connection",
             AsyncMock(return_value={"provider": "mock", "status": "ok", "latency_ms": 12, "detail": "OK"}),
         )
-        # Verify router imports get_all_providers_live_status properly
         status_res = client.get("/api/v1/admin/api-config/status", headers=headers)
         assert status_res.status_code == 200
         assert "redis" in status_res.json()["statuses"]
+        assert "database" in status_res.json()["statuses"]
+        assert "tables" in status_res.json()["statuses"]["database"]["metrics"]
     finally:
         settings.GROQ_API_KEY = orig_groq
         settings.REDIS_URL = orig_redis
         settings.RATE_LIMIT_REQUESTS_PER_MINUTE = orig_rl
+        settings.APP_ENV = orig_app_env
+        settings.APP_PORT = orig_app_port
 
 
 def test_admin_bulk_parse_file_excel_csv_json_and_templates(admin_db_session):

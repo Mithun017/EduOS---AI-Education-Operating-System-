@@ -1,0 +1,24 @@
+{
+  "timestamp_utc": "2026-12-06T08:27:14.973134+00:00",
+  "already_valid_in_db": [],
+  "migrated_or_reencrypted": [
+    "NVIDIA_NIM_API_KEY",
+    "NVIDIA_NIM_BASE_URL",
+    "GOOGLE_GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "TAVILY_API_KEY",
+    "CLOUDINARY_CLOUD_NAME",
+    "CLOUDINARY_API_KEY",
+    "CLOUDINARY_API_SECRET",
+    "REDIS_URL",
+    "RATE_LIMIT_REQUESTS_PER_MINUTE"
+  ],
+  "missing_in_env_and_db": [],
+  "verified_count": 10,
+  "policy": {
+    "algorithm": "AES-256-GCM",
+    "strength": "high",
+    "kdf_iterations": 310000,
+    "current_key_version": 1
+  }
+}

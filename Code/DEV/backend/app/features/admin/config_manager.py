@@ -8,8 +8,16 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 import httpx
 import redis.asyncio as aioredis
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.key_vault import (
+    SUPER_ADMIN_ONLY_WRITE_KEYS,
+    inspect_database_telemetry,
+    list_vault_records_masked,
+    sync_keys_from_db,
+    upsert_api_keys_in_db,
+)
 from app.rag.ingestion import configure_cloudinary
 
 logger = logging.getLogger(__name__)
@@ -117,6 +125,18 @@ def get_masked_api_config() -> Dict[str, Any]:
                 not in {"", "localhost", "127.0.0.1", "::1"}
             ),
         },
+        "jwt": {
+            "secret_set": is_configured_secret(settings.JWT_SECRET_KEY) and settings.JWT_SECRET_KEY != "replace_with_a_strong_random_secret_minimum_32_chars",
+            "secret_masked": mask_secret(settings.JWT_SECRET_KEY),
+            "algorithm": settings.JWT_ALGORITHM,
+            "access_token_expire_minutes": settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES,
+            "refresh_token_expire_days": settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS,
+        },
+        "app_settings": {
+            "app_env": settings.APP_ENV,
+            "app_host": settings.APP_HOST,
+            "app_port": settings.APP_PORT,
+        },
         "rate_limit_requests_per_minute": settings.RATE_LIMIT_REQUESTS_PER_MINUTE,
     }
 
@@ -188,6 +208,54 @@ def apply_api_config_updates(
         configure_cloudinary()
 
     return get_masked_api_config()
+
+
+async def get_db_api_config(
+    db: AsyncSession,
+    user_role: str = "college_admin",
+) -> Dict[str, Any]:
+    """Sync encrypted keys from DB into settings and return masked payload + vault metadata."""
+    await sync_keys_from_db(db)
+    vault_keys, policy = await list_vault_records_masked(db)
+    cfg = get_masked_api_config()
+    cfg["source"] = "database"
+    cfg["table_name"] = "api-env"
+    cfg["can_reveal_secrets"] = (user_role == "super_admin")
+    cfg["can_edit_core_settings"] = (user_role == "super_admin")
+    cfg["encryption_policy"] = policy
+    cfg["vault_keys"] = vault_keys
+    return cfg
+
+
+async def apply_db_api_config_updates(
+    db: AsyncSession,
+    updates: Dict[str, Any],
+    clear_keys: Optional[List[str]] = None,
+    custom_keys: Optional[Dict[str, str]] = None,
+    updated_by_email: Optional[str] = None,
+    user_role: str = "college_admin",
+) -> Dict[str, Any]:
+    """Persist config updates encrypted into `"api-env"` (DB-only, no .env writes)."""
+    merged_updates = dict(updates or {})
+    if custom_keys:
+        for ck, cv in custom_keys.items():
+            clean_name = (ck or "").strip().upper().replace(" ", "_")
+            if clean_name and cv is not None:
+                merged_updates[clean_name] = cv
+
+    attempted_protected = (set(merged_updates.keys()) | set(clear_keys or [])) & SUPER_ADMIN_ONLY_WRITE_KEYS
+    if attempted_protected and user_role != "super_admin":
+        raise PermissionError(
+            f"Only Super Admin can modify core JWT/App settings ({', '.join(sorted(attempted_protected))})."
+        )
+
+    await upsert_api_keys_in_db(
+        db=db,
+        updates=merged_updates,
+        clear_keys=clear_keys,
+        updated_by_email=updated_by_email,
+    )
+    return await get_db_api_config(db, user_role=user_role)
 
 
 async def test_provider_connection(
@@ -334,8 +402,8 @@ async def test_provider_connection(
         return {"provider": provider_id, "status": "error", "latency_ms": lat, "detail": str(e)[:150]}
 
 
-async def get_all_providers_live_status() -> Dict[str, Any]:
-    """Check live online connectivity and capacity metrics concurrently for all keys."""
+async def get_all_providers_live_status(db: Optional[AsyncSession] = None) -> Dict[str, Any]:
+    """Check live online connectivity and capacity metrics concurrently for all keys & Supabase DB."""
     provider_ids = ["nvidia_nim", "google_gemini", "groq", "tavily", "cloudinary", "redis"]
     results = await asyncio.gather(
         *(test_provider_connection(pid) for pid in provider_ids),
@@ -352,4 +420,27 @@ async def get_all_providers_live_status() -> Dict[str, Any]:
             }
         else:
             status_map[pid] = res
+
+    if db is not None:
+        try:
+            db_tel = await inspect_database_telemetry(db)
+            st_info = db_tel.get("storage", {}) or {}
+            status_map["database"] = {
+                "provider": "database",
+                "status": "ok",
+                "latency_ms": db_tel.get("latency_ms", 0),
+                "detail": (
+                    f"{db_tel.get('provider')} • {st_info.get('used_human', '0 B')} / "
+                    f"{st_info.get('quota_mb', '—')} MB ({db_tel.get('tables_count', 0)} tables)"
+                ),
+                "metrics": db_tel,
+            }
+        except Exception as db_exc:
+            status_map["database"] = {
+                "provider": "database",
+                "status": "error",
+                "latency_ms": 0,
+                "detail": str(db_exc)[:150],
+            }
+
     return {"statuses": status_map, "checked_at": time.time()}
