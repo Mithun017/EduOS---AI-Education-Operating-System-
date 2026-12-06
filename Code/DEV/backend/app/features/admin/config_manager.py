@@ -1,10 +1,13 @@
+import asyncio
 import base64
 import os
 import time
 import logging
+import urllib.parse
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 import httpx
+import redis.asyncio as aioredis
 
 from app.core.config import settings
 from app.rag.ingestion import configure_cloudinary
@@ -20,6 +23,7 @@ SECRET_FIELDS = {
     "TAVILY_API_KEY",
     "CLOUDINARY_API_KEY",
     "CLOUDINARY_API_SECRET",
+    "REDIS_URL",
 }
 
 NON_SECRET_FIELDS = {
@@ -39,6 +43,22 @@ def mask_secret(value: str) -> str:
     if len(val) <= 8:
         return "••••••••"
     return f"{val[:4]}••••{val[-4:]}"
+
+
+def mask_redis_url(value: str) -> str:
+    """Return a non-reversible masked Redis URL without exposing password."""
+    val = (value or "").strip()
+    if not val:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(val)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        user = f"{parsed.username}:***@" if (parsed.username or parsed.password) else ""
+        path = parsed.path or ""
+        return f"{parsed.scheme}://{user}{host}{port}{path}"
+    except Exception:
+        return mask_secret(val)
 
 
 def is_configured_secret(value: str) -> bool:
@@ -86,6 +106,16 @@ def get_masked_api_config() -> Dict[str, Any]:
             "api_key_masked": mask_secret(settings.CLOUDINARY_API_KEY),
             "api_secret_set": is_configured_secret(settings.CLOUDINARY_API_SECRET),
             "api_secret_masked": mask_secret(settings.CLOUDINARY_API_SECRET),
+        },
+        "redis": {
+            "is_set": is_configured_secret(settings.REDIS_URL),
+            "masked_url": mask_redis_url(settings.REDIS_URL),
+            "host": urllib.parse.urlparse((settings.REDIS_URL or "").strip()).hostname or "",
+            "tls": (settings.REDIS_URL or "").strip().startswith("rediss://"),
+            "is_hosted": (
+                (urllib.parse.urlparse((settings.REDIS_URL or "").strip()).hostname or "").lower()
+                not in {"", "localhost", "127.0.0.1", "::1"}
+            ),
         },
         "rate_limit_requests_per_minute": settings.RATE_LIMIT_REQUESTS_PER_MINUTE,
     }
@@ -223,10 +253,103 @@ async def test_provider_connection(
                 res = await client.get(f"https://api.cloudinary.com/v1_1/{cloud}/ping", headers={"Authorization": f"Basic {auth_str}"})
                 lat = int((time.time() - start) * 1000)
                 if res.status_code == 200:
-                    return {"provider": provider_id, "status": "ok", "latency_ms": lat, "detail": f"Cloudinary '{cloud}' connected"}
+                    usage_metrics: Dict[str, Any] = {}
+                    try:
+                        usage_res = await client.get(f"https://api.cloudinary.com/v1_1/{cloud}/usage", headers={"Authorization": f"Basic {auth_str}"})
+                        if usage_res.status_code == 200:
+                            uj = usage_res.json()
+                            st_obj = uj.get("storage", {}) or {}
+                            cr_obj = uj.get("credits", {}) or {}
+                            obj_obj = uj.get("objects", {}) or {}
+                            usage_metrics = {
+                                "plan": uj.get("plan"),
+                                "storage_used_bytes": st_obj.get("usage"),
+                                "storage_limit_bytes": st_obj.get("limit"),
+                                "credits_used": cr_obj.get("usage"),
+                                "credits_limit": cr_obj.get("limit"),
+                                "objects_count": obj_obj.get("usage"),
+                            }
+                    except Exception:
+                        pass
+                    return {
+                        "provider": provider_id,
+                        "status": "ok",
+                        "latency_ms": lat,
+                        "detail": f"Cloudinary '{cloud}' connected",
+                        "metrics": usage_metrics,
+                    }
                 return {"provider": provider_id, "status": "error", "latency_ms": lat, "detail": f"HTTP {res.status_code}"}
+
+            if provider_id == "redis":
+                redis_url = (override_key or settings.REDIS_URL or "").strip()
+                if not is_configured_secret(redis_url):
+                    return {"provider": provider_id, "status": "error", "latency_ms": 0, "detail": "REDIS_URL not set"}
+                r_client = None
+                try:
+                    r_client = aioredis.from_url(
+                        redis_url,
+                        decode_responses=True,
+                        socket_connect_timeout=5,
+                        socket_timeout=5,
+                    )
+                    pong = await r_client.ping()
+                    lat = int((time.time() - start) * 1000)
+                    info_mem = await r_client.info("memory")
+                    db_keys = await r_client.dbsize()
+                    used_bytes = int(info_mem.get("used_memory", 0) or 0)
+                    max_bytes = int(info_mem.get("maxmemory", 0) or 0)
+                    used_human = info_mem.get("used_memory_human") or f"{used_bytes} B"
+                    max_human = info_mem.get("maxmemory_human") if max_bytes > 0 else "No limit"
+                    host = urllib.parse.urlparse(redis_url).hostname or "redis"
+                    is_upstash = "upstash.io" in host.lower()
+                    return {
+                        "provider": provider_id,
+                        "status": "ok" if pong else "error",
+                        "latency_ms": lat,
+                        "detail": f"{'Upstash Redis' if is_upstash else 'Redis'} online ({host}) • {db_keys} keys • {used_human} / {max_human}",
+                        "metrics": {
+                            "host": host,
+                            "tls": redis_url.startswith("rediss://"),
+                            "provider_type": "Upstash Cloud Redis" if is_upstash else "Redis",
+                            "keys_count": int(db_keys),
+                            "used_memory_bytes": used_bytes,
+                            "max_memory_bytes": max_bytes,
+                            "used_memory_human": used_human,
+                            "max_memory_human": max_human,
+                        },
+                    }
+                except Exception as redis_exc:
+                    lat = int((time.time() - start) * 1000)
+                    return {"provider": provider_id, "status": "error", "latency_ms": lat, "detail": str(redis_exc)[:150]}
+                finally:
+                    if r_client is not None:
+                        try:
+                            await r_client.aclose()
+                        except Exception:
+                            pass
 
             return {"provider": provider_id, "status": "error", "latency_ms": 0, "detail": f"Unknown provider '{provider_id}'"}
     except Exception as e:
         lat = int((time.time() - start) * 1000)
         return {"provider": provider_id, "status": "error", "latency_ms": lat, "detail": str(e)[:150]}
+
+
+async def get_all_providers_live_status() -> Dict[str, Any]:
+    """Check live online connectivity and capacity metrics concurrently for all keys."""
+    provider_ids = ["nvidia_nim", "google_gemini", "groq", "tavily", "cloudinary", "redis"]
+    results = await asyncio.gather(
+        *(test_provider_connection(pid) for pid in provider_ids),
+        return_exceptions=True,
+    )
+    status_map: Dict[str, Any] = {}
+    for pid, res in zip(provider_ids, results):
+        if isinstance(res, Exception):
+            status_map[pid] = {
+                "provider": pid,
+                "status": "error",
+                "latency_ms": 0,
+                "detail": str(res)[:150],
+            }
+        else:
+            status_map[pid] = res
+    return {"statuses": status_map, "checked_at": time.time()}

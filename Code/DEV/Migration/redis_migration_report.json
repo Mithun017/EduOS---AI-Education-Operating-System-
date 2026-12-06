@@ -1,0 +1,27 @@
+{
+  "timestamp_utc": "2026-12-06T06:01:53.884245+00:00",
+  "source_url": "redis://localhost:6379/0",
+  "target_url": "rediss://default:***@precious-osprey-248715.upstash.io:6379",
+  "dry_run": false,
+  "source": {
+    "reachable": true,
+    "keys_scanned": 0,
+    "dbsize": 0
+  },
+  "target": {
+    "reachable": true,
+    "latency_ms": 300,
+    "probe_verified": true,
+    "dbsize_before": 0,
+    "used_memory_human": "0.000B",
+    "maxmemory_human": "64.000MB",
+    "dbsize_after": 0
+  },
+  "migration_counts": {
+    "migrated": 0,
+    "skipped_existing": 0,
+    "skipped_other": 0,
+    "errors": 0
+  },
+  "errors": []
+}

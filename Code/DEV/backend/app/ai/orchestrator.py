@@ -6,6 +6,7 @@ import redis.asyncio as aioredis
 from fastapi import HTTPException, status
 
 from app.core.config import settings
+from app.core.redis_client import get_redis_client
 from app.ai.providers.base import AIProvider, AIRequest, AIChunk, AIMessage
 from app.ai.providers.nim_provider import NIMProvider
 from app.ai.providers.gemini_provider import GeminiProvider
@@ -23,7 +24,7 @@ class RateLimitExceededError(HTTPException):
 
 class AIOrchestrator:
     def __init__(self, redis_client: Optional[aioredis.Redis] = None):
-        self.redis_client = redis_client
+        self.redis_client = redis_client if redis_client is not None else get_redis_client()
         self.providers: List[AIProvider] = [
             NIMProvider(),
             GeminiProvider(),
@@ -45,14 +46,18 @@ class AIOrchestrator:
         if not self.redis_client or not institution_id:
             return
         
-        # Redis token bucket rate limiting per institution
+        # Redis token bucket rate limiting per institution (fail-open on transient Redis errors)
         current_minute = int(time.time() // 60)
         key = f"rate:{institution_id}:{current_minute}"
-        
-        count = await self.redis_client.incr(key)
-        if count == 1:
-            await self.redis_client.expire(key, 65) # 65 sec TTL
-            
+
+        try:
+            count = await self.redis_client.incr(key)
+            if count == 1:
+                await self.redis_client.expire(key, 65) # 65 sec TTL
+        except Exception as exc:
+            logger.warning(f"Redis rate-limit check bypassed due to connection error: {exc}")
+            return
+
         if count > settings.RATE_LIMIT_REQUESTS_PER_MINUTE:
             logger.warning(f"Rate limit exceeded for institution {institution_id}: {count} reqs/min")
             raise RateLimitExceededError(f"Rate limit exceeded. Maximum {settings.RATE_LIMIT_REQUESTS_PER_MINUTE} requests per minute.")

@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
+from app.core.redis_client import init_redis, close_redis, ping_redis
 from app.core.tenant import tenant_middleware
 from app.db.session import init_db
 from app.features.teacher_assistant.router import router as teacher_router
@@ -17,7 +18,11 @@ from app.features.admin.router import router as admin_router
 async def lifespan(app: FastAPI):
     # Automatically initialize DB tables & seed initial data on server launch
     await init_db()
-    yield
+    await init_redis()
+    try:
+        yield
+    finally:
+        await close_redis()
 
 app = FastAPI(
     title="EduOS Prototype API",
@@ -714,8 +719,11 @@ async def root():
 
 @app.get("/health")
 async def health_check():
+    redis_status = await ping_redis()
     return {
         "status": "healthy",
-        "version": "1.0.0"
+        "version": "1.0.0",
+        "redis": "connected" if redis_status.get("connected") else "unavailable",
+        "redis_latency_ms": redis_status.get("latency_ms", 0),
     }
 

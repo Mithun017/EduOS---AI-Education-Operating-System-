@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
 from app.core.security import require_admin
+from app.core.redis_client import init_redis
 from app.ws.stream import classroom_manager
 from app.features.admin.service import AdminService
 from app.features.admin.bulk_import import parse_uploaded_students_file, generate_student_template_xlsx
@@ -12,6 +13,7 @@ from app.features.admin.config_manager import (
     get_masked_api_config,
     apply_api_config_updates,
     test_provider_connection,
+    get_all_providers_live_status,
 )
 from app.features.admin.schemas import (
     AdminUserSummary,
@@ -195,7 +197,15 @@ async def update_api_config(
     admin_payload: dict = Depends(require_admin),
 ):
     updates = req.model_dump(exclude={"clear_keys"}, exclude_none=True)
-    return apply_api_config_updates(updates=updates, clear_keys=req.clear_keys)
+    result = apply_api_config_updates(updates=updates, clear_keys=req.clear_keys)
+    if "REDIS_URL" in updates or "REDIS_URL" in (req.clear_keys or []):
+        await init_redis(force_reload=True)
+    return result
+
+
+@router.get("/api-config/status")
+async def get_api_config_live_status(admin_payload: dict = Depends(require_admin)):
+    return await get_all_providers_live_status()
 
 
 @router.post("/api-config/test")

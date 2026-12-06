@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
 from app.core.config import settings
+from app.core.redis_client import ping_redis
 from app.core.security import get_password_hash
 from app.ai.orchestrator import AIOrchestrator
 from app.ws.stream import classroom_manager
@@ -513,11 +514,13 @@ class AdminService:
                 )
             )
 
+        redis_health = await ping_redis()
         services = {
             "database": True,
             "tavily_search": bool(settings.TAVILY_API_KEY and "your_" not in settings.TAVILY_API_KEY),
             "cloudinary_storage": bool(settings.CLOUDINARY_CLOUD_NAME and "your_" not in settings.CLOUDINARY_CLOUD_NAME),
             "redis_configured": bool(settings.REDIS_URL),
+            "redis_connected": bool(redis_health.get("connected")),
         }
 
         # 6. Per-user Canvas Time, AI Tokens & Activity Aggregation

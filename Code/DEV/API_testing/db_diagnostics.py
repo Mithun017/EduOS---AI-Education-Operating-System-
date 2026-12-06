@@ -582,11 +582,13 @@ def inspect_redis(redis_url: Optional[str] = None) -> Dict[str, Any]:
     start = time.time()
     client = None
     timeout_s = 1.5 if not is_online else 4.0
+    provider = "Upstash Cloud Redis" if "upstash.io" in host else ("Online Redis" if is_online else "Local Redis")
     try:
         client = redis.from_url(raw_url, socket_connect_timeout=timeout_s, socket_timeout=timeout_s)
         pong = client.ping()
         latency_ms = int((time.time() - start) * 1000)
         info_mem = client.info("memory")
+        key_count = client.dbsize()
         used_human = info_mem.get("used_memory_human", "N/A")
         max_mem = int(info_mem.get("maxmemory", 0) or 0)
         used_mem = int(info_mem.get("used_memory", 0) or 0)
@@ -594,10 +596,12 @@ def inspect_redis(redis_url: Optional[str] = None) -> Dict[str, Any]:
         remaining_human = _format_bytes(max(0, max_mem - used_mem)) if max_mem > 0 else "Unlimited / OS RAM"
         return {
             "status": "PASS" if pong else "FAIL",
-            "message": f"Redis PING OK ({latency_ms}ms) • Used: {used_human} • Remaining: {remaining_human}",
+            "message": f"{provider} PING OK ({latency_ms}ms) • Keys: {key_count} • Used: {used_human} • Remaining: {remaining_human}",
             "latency_ms": latency_ms,
             "is_online": is_online,
+            "provider": provider,
             "masked_url": masked,
+            "key_count": key_count,
             "used_human": used_human,
             "max_human": max_human,
             "remaining_human": remaining_human,

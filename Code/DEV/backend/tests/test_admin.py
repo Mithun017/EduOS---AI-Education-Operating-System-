@@ -1,3 +1,4 @@
+from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
@@ -250,14 +251,16 @@ async def test_admin_bootstrap_only_when_no_admin_exists():
 
 
 def test_admin_api_config_masks_secrets_and_updates_safely(tmp_path, monkeypatch, admin_db_session):
-    from app.features.admin import config_manager
+    from app.features.admin import config_manager, router as admin_router
     from app.core.config import settings
 
     temp_env = tmp_path / ".env"
     temp_env.write_text("# test env\nGROQ_API_KEY=old_key_123456\n", encoding="utf-8")
     monkeypatch.setattr(config_manager, "ENV_FILE_PATH", temp_env)
+    monkeypatch.setattr(admin_router, "init_redis", AsyncMock(return_value=None))
 
     orig_groq = settings.GROQ_API_KEY
+    orig_redis = settings.REDIS_URL
     orig_rl = settings.RATE_LIMIT_REQUESTS_PER_MINUTE
     try:
         client = TestClient(app)
@@ -267,26 +270,54 @@ def test_admin_api_config_masks_secrets_and_updates_safely(tmp_path, monkeypatch
         admin_token = _token_for("admin_a", "inst_a", "super_admin", "admin@a.edu")
         headers = {"Authorization": f"Bearer {admin_token}"}
 
-        # Update Groq key and rate limit
+        # Update Groq key, Redis URL, and rate limit
         put_res = client.put(
             "/api/v1/admin/api-config",
             headers=headers,
-            json={"GROQ_API_KEY": "gsk_super_secret_key_9999", "RATE_LIMIT_REQUESTS_PER_MINUTE": 250},
+            json={
+                "GROQ_API_KEY": "gsk_super_secret_key_9999",
+                "REDIS_URL": "rediss://default:secret_redis_tok@example.upstash.io:6379",
+                "RATE_LIMIT_REQUESTS_PER_MINUTE": 250,
+            },
         )
         assert put_res.status_code == 200
         assert "gsk_super_secret_key_9999" not in put_res.text
+        assert "secret_redis_tok" not in put_res.text
         assert settings.GROQ_API_KEY == "gsk_super_secret_key_9999"
+        assert settings.REDIS_URL == "rediss://default:secret_redis_tok@example.upstash.io:6379"
         assert settings.RATE_LIMIT_REQUESTS_PER_MINUTE == 250
-        assert "GROQ_API_KEY=gsk_super_secret_key_9999" in temp_env.read_text(encoding="utf-8")
+        env_contents = temp_env.read_text(encoding="utf-8")
+        assert "GROQ_API_KEY=gsk_super_secret_key_9999" in env_contents
+        assert "REDIS_URL=rediss://default:secret_redis_tok@example.upstash.io:6379" in env_contents
 
         get_res = client.get("/api/v1/admin/api-config", headers=headers)
         assert get_res.status_code == 200
         assert "gsk_super_secret_key_9999" not in get_res.text
+        assert "secret_redis_tok" not in get_res.text
         groq_entry = [p for p in get_res.json()["providers"] if p["id"] == "groq"][0]
         assert groq_entry["is_set"] is True
         assert groq_entry["masked_key"] == "gsk_••••9999"
+        redis_entry = get_res.json()["redis"]
+        assert redis_entry["is_set"] is True
+        assert redis_entry["tls"] is True
+        assert redis_entry["is_hosted"] is True
+        assert "example.upstash.io" in redis_entry["masked_url"]
+        assert "secret_redis_tok" not in redis_entry["masked_url"]
+
+        # Unauthenticated status check must fail; authenticated returns statuses map
+        assert client.get("/api/v1/admin/api-config/status").status_code == 401
+        monkeypatch.setattr(
+            config_manager,
+            "test_provider_connection",
+            AsyncMock(return_value={"provider": "mock", "status": "ok", "latency_ms": 12, "detail": "OK"}),
+        )
+        # Verify router imports get_all_providers_live_status properly
+        status_res = client.get("/api/v1/admin/api-config/status", headers=headers)
+        assert status_res.status_code == 200
+        assert "redis" in status_res.json()["statuses"]
     finally:
         settings.GROQ_API_KEY = orig_groq
+        settings.REDIS_URL = orig_redis
         settings.RATE_LIMIT_REQUESTS_PER_MINUTE = orig_rl
 
 

@@ -645,6 +645,13 @@ export interface AdminApiConfig {
     api_secret_set: boolean;
     api_secret_masked: string;
   };
+  redis?: {
+    is_set: boolean;
+    masked_url: string;
+    host: string;
+    tls: boolean;
+    is_hosted: boolean;
+  };
   rate_limit_requests_per_minute: number;
 }
 
@@ -653,6 +660,12 @@ export interface TestApiProviderResult {
   status: "ok" | "error";
   latency_ms: number;
   detail: string;
+  metrics?: Record<string, any>;
+}
+
+export interface AdminApiStatusResponse {
+  statuses: Record<string, TestApiProviderResult>;
+  checked_at: number;
 }
 
 export const fetchAdminApiConfig = async (token: string): Promise<AdminApiConfig> => {
@@ -696,6 +709,14 @@ export const testAdminApiProvider = async (
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to test provider");
+  }
+  return res.json();
+};
+
+export const fetchAdminApiStatus = async (token: string): Promise<AdminApiStatusResponse> => {
+  const res = await adminGetFetch(`${API_BASE_URL}/api/v1/admin/api-config/status`, token);
+  if (!res.ok) {
+    await throwAdminApiError(res, "Failed to verify live API connectivity");
   }
   return res.json();
 };

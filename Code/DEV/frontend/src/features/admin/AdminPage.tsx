@@ -52,6 +52,7 @@ import {
   fetchAdminMonitoring,
   closeAdminClassroom,
   fetchAdminApiConfig,
+  fetchAdminApiStatus,
   updateAdminApiConfig,
   testAdminApiProvider,
   type AdminUserSummary,
@@ -62,6 +63,7 @@ import {
   type AdminApiConfig,
   type TestApiProviderResult,
 } from '../../lib/api';
+import { ApiUsageAndConnectivityPanel } from './ApiUsageAndConnectivityPanel';
 import { useEduOSStore } from '../../store/store';
 
 interface AdminSession {
@@ -182,6 +184,7 @@ export const AdminPage: React.FC = () => {
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
   const [apiTestResults, setApiTestResults] = useState<Record<string, TestApiProviderResult>>({});
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
+  const [isCheckingApiStatus, setIsCheckingApiStatus] = useState(false);
   const [isSavingApis, setIsSavingApis] = useState(false);
   const [apiSavedBanner, setApiSavedBanner] = useState<string | null>(null);
   const [isLoadingData, setIsLoadingData] = useState(false);
@@ -392,6 +395,28 @@ export const AdminPage: React.FC = () => {
   useEffect(() => {
     loadConsoleData();
   }, [loadConsoleData]);
+
+  const refreshLiveApiStatus = useCallback(async () => {
+    const token = adminTokenRef.current;
+    if (!token) return;
+    setIsCheckingApiStatus(true);
+    try {
+      const res = await fetchAdminApiStatus(token);
+      if (res?.statuses) {
+        setApiTestResults((prev) => ({ ...prev, ...res.statuses }));
+      }
+    } catch {
+      // Non-fatal: individual Test Live buttons remain usable
+    } finally {
+      setIsCheckingApiStatus(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (adminSession?.token && activeTab === 'apis') {
+      refreshLiveApiStatus();
+    }
+  }, [adminSession?.token, activeTab, refreshLiveApiStatus]);
 
   useEffect(() => {
     if (!adminSession?.email || !autoRefresh) return;
@@ -1013,7 +1038,7 @@ export const AdminPage: React.FC = () => {
       isRateLimitDirtyRef.current = false;
       setRateLimitDraft(updated.rate_limit_requests_per_minute);
       setApiSavedBanner('API configuration updated live for the main application and persisted to .env.');
-      await loadConsoleData();
+      await Promise.all([loadConsoleData(), refreshLiveApiStatus()]);
     } catch (err: any) {
       setDataError(err?.message || 'Failed to save API configuration');
     } finally {
@@ -1034,7 +1059,7 @@ export const AdminPage: React.FC = () => {
         return next;
       });
       setApiSavedBanner(`${envKey} cleared from live configuration.`);
-      await loadConsoleData();
+      await Promise.all([loadConsoleData(), refreshLiveApiStatus()]);
     } catch (err: any) {
       setDataError(err?.message || 'Failed to clear API key');
     } finally {
@@ -2926,6 +2951,14 @@ export const AdminPage: React.FC = () => {
               </div>
             )}
 
+            <ApiUsageAndConnectivityPanel
+              apiConfig={apiConfig}
+              monitoring={monitoring}
+              liveStatuses={apiTestResults}
+              isCheckingStatus={isCheckingApiStatus}
+              onRefreshLiveStatus={refreshLiveApiStatus}
+            />
+
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* AI & Search Providers */}
               <div className="glass-panel p-5 space-y-4">
@@ -2948,7 +2981,7 @@ export const AdminPage: React.FC = () => {
                     return (
                       <div key={prov.id} className="p-3.5 rounded-xl bg-[var(--card-bg)] border border-[var(--border-subtle)] space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-extrabold text-[var(--text-primary)]">{prov.label}</span>
                             <span
                               className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border ${
@@ -2959,6 +2992,17 @@ export const AdminPage: React.FC = () => {
                             >
                               {prov.is_set ? `Active: ${prov.masked_key}` : 'Not Configured'}
                             </span>
+                            {testRes && (
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border ${
+                                  testRes.status === 'ok'
+                                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                                    : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                                }`}
+                              >
+                                {testRes.status === 'ok' ? `● Online • ${testRes.latency_ms}ms` : '● Offline'}
+                              </span>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1.5">
@@ -3030,11 +3074,26 @@ export const AdminPage: React.FC = () => {
               {/* Storage & Rate Limits */}
               <div className="space-y-6">
                 <div className="glass-panel p-5 space-y-4">
-                  <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
                     <div className="flex items-center gap-2">
                       <Database size={18} className="text-[var(--accent-primary)]" />
                       <div>
-                        <h2 className="text-sm font-extrabold">Cloudinary Object Storage</h2>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-sm font-extrabold">Cloudinary Object Storage</h2>
+                          {apiTestResults.cloudinary && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border ${
+                                apiTestResults.cloudinary.status === 'ok'
+                                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                                  : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                              }`}
+                            >
+                              {apiTestResults.cloudinary.status === 'ok'
+                                ? `● Online • ${apiTestResults.cloudinary.latency_ms}ms`
+                                : '● Offline'}
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[10px] text-[var(--text-secondary)]">Used for institutional document storage</p>
                       </div>
                     </div>
@@ -3095,6 +3154,105 @@ export const AdminPage: React.FC = () => {
                       >
                         {apiTestResults.cloudinary.status === 'ok' ? 'PASS' : 'FAIL'} ({apiTestResults.cloudinary.latency_ms} ms):{' '}
                         {apiTestResults.cloudinary.detail}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Hosted Redis Cache & Rate Limiter Card */}
+                <div className="glass-panel p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Zap size={18} className="text-[var(--accent-primary)] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-sm font-extrabold">Hosted Redis (Upstash / Cache)</h2>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border ${
+                              apiConfig?.redis?.is_set
+                                ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                                : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                            }`}
+                          >
+                            {apiConfig?.redis?.is_set
+                              ? `${apiConfig.redis.is_hosted ? 'Cloud' : 'Local'}${apiConfig.redis.tls ? ' TLS' : ''}`
+                              : 'Not Configured'}
+                          </span>
+                          {apiTestResults.redis && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border ${
+                                apiTestResults.redis.status === 'ok'
+                                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                                  : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                              }`}
+                            >
+                              {apiTestResults.redis.status === 'ok'
+                                ? `● Online • ${apiTestResults.redis.latency_ms}ms`
+                                : '● Offline'}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[10px] text-[var(--text-secondary)] truncate">
+                          {apiConfig?.redis?.is_set
+                            ? `Active: ${apiConfig.redis.masked_url}`
+                            : 'Configure Upstash rediss:// URL for hosted caching & rate limiting'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleTestProvider('redis', 'REDIS_URL')}
+                        disabled={testingProvider === 'redis'}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border border-[var(--border-subtle)] text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        <Zap size={11} />
+                        <span>{testingProvider === 'redis' ? 'Testing...' : 'Test Live'}</span>
+                      </button>
+                      {apiConfig?.redis?.is_set && (
+                        <button
+                          type="button"
+                          onClick={() => handleClearApiKey('REDIS_URL')}
+                          className="px-2 py-1 rounded-lg bg-rose-500/10 text-rose-400 border border-rose-500/30 text-[10px] font-bold cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="relative flex items-center">
+                      <input
+                        type={revealedKeys.REDIS_URL ? 'text' : 'password'}
+                        value={apiDraft.REDIS_URL ?? ''}
+                        onChange={(e) => setApiDraft((prev) => ({ ...prev, REDIS_URL: e.target.value }))}
+                        placeholder={
+                          apiConfig?.redis?.is_set
+                            ? 'Enter new REDIS_URL (rediss://...) to replace'
+                            : 'Paste Upstash REDIS_URL (rediss://default:...@host:6379)'
+                        }
+                        className="w-full px-3 py-2 pr-9 bg-[var(--input-bg)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono focus:outline-none focus:border-[var(--accent-primary)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setRevealedKeys((prev) => ({ ...prev, REDIS_URL: !prev.REDIS_URL }))}
+                        className="absolute right-2.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        {revealedKeys.REDIS_URL ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+
+                    {apiTestResults.redis && (
+                      <div
+                        className={`text-[11px] font-mono px-2.5 py-1.5 rounded-lg border ${
+                          apiTestResults.redis.status === 'ok'
+                            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                            : 'bg-rose-500/10 text-rose-400 border-rose-500/30'
+                        }`}
+                      >
+                        {apiTestResults.redis.status === 'ok' ? 'PASS' : 'FAIL'} ({apiTestResults.redis.latency_ms} ms):{' '}
+                        {apiTestResults.redis.detail}
                       </div>
                     )}
                   </div>

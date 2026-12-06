@@ -195,6 +195,7 @@ class UpdateApiConfigRequest(BaseModel):
     CLOUDINARY_CLOUD_NAME: Optional[str] = None
     CLOUDINARY_API_KEY: Optional[str] = None
     CLOUDINARY_API_SECRET: Optional[str] = None
+    REDIS_URL: Optional[str] = None
     RATE_LIMIT_REQUESTS_PER_MINUTE: Optional[int] = None
     clear_keys: List[str] = []
 
